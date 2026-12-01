@@ -1,0 +1,112 @@
+# overseer-git-sync
+
+Keeps the documents of an [Overseer](https://github.com/AxelStrem/Overseer) server in step with a
+GitHub repository. It is a workload beside the server, as Overseer's `DEPLOYING.md` describes
+("Running things beside Overseer"): its own container, working on the same documents folder.
+
+Every few minutes it:
+
+1. packs the folder's history if it has grown, so the history never fills the disk the documents
+   are on;
+2. commits whatever changed in the folder;
+3. takes in what was pushed to the repository - a document edited on a laptop - and merges it;
+4. pushes the result.
+
+Overseer notices a file changed under it within a couple of seconds, so a document that arrives
+this way is in the page on its next look.
+
+## The first start
+
+The folder becomes a git repository. Nothing in it is moved, changed or erased: the only files it
+writes are `.gitattributes` and `.gitignore`, and to an existing one of either it only adds. Every
+document is committed and pushed. The repository should be empty, or hold only a README.
+
+- **Repository empty**: the documents are pushed as its first commit.
+- **Repository with files already, folder with documents too**: the two are merged. Neither side
+  loses a file; a document both have is merged as below.
+- **Repository with documents, folder empty**: the documents are taken from the repository. This
+  is how a new server is filled from the history of an old one.
+
+## Merging
+
+A document changed on both sides is merged place by place. Where both added lines at the same
+spot - an entry at the end of the same list - both are kept, the server's first. Where both
+changed the same lines, the server's lines win, and the log names the document: the remote's
+version is still in the history. A merged document that would not read correctly - its blocks no
+longer balance - is kept as the server's whole copy. Any other file changed on both sides is
+taken from the repository.
+
+`overseer-writes.jsonl`, the server's journal of writes, is only ever appended to, and is merged
+by keeping both sides' lines.
+
+A file deleted on one side and changed on the other cannot be decided, and the merge is undone:
+the folder is left as it was and the log says so. Pull the history, resolve it, and push.
+
+## What is kept
+
+Everything in the folder except what `.gitignore` leaves out: the files Overseer is halfway
+through writing (`*.tmp`, `*.part`), lock files, and `overseer-cache/`. Overseer's undo store
+hides itself. Add to `.gitignore` to leave out more.
+
+GitHub refuses a file over 100 MB anywhere in the history. If one was committed and is smaller or
+gone by the next push, the commits not yet pushed are folded into one without it. If it is still
+that large, the push fails until it is made smaller.
+
+## Settings
+
+| Variable | Default | |
+| --- | --- | --- |
+| `GITHUB_REPO` | - | The repository: `owner/repo`, its page, or its clone address. Empty keeps a local history only. |
+| `GITHUB_TOKEN` | - | A token that may write to it (below). |
+| `SYNC_EVERY_MINUTES` | `15` | Minutes between syncs. |
+| `GIT_BRANCH` | `main` | The branch to sync with. |
+| `PUID`, `PGID` | the image's own user | The user and group to run as: the same as Overseer's. |
+| `TZ` | UTC | The time zone of the commit messages. |
+| `SYNC_DOCUMENTS` | `/data` | Where the documents are mounted in the container. |
+
+The token is a [fine-grained token](https://github.com/settings/personal-access-tokens/new) for
+that one repository, with **Contents: Read and write** and nothing else. It is read from the
+environment whenever git asks for it, and is never written to the folder or to the log; give it
+in the template's masked field, not in `GITHUB_REPO`.
+
+## On Unraid
+
+1. On the Docker tab, add
+   `https://github.com/AxelStrem/overseer-git-sync` under Template repositories, then add the
+   `overseer-git-sync` container.
+2. Set **Documents** to the same path as Overseer's (`/mnt/user/appdata/overseer/documents`
+   unless you changed it), **PUID** and **PGID** to Overseer's, and fill in `GITHUB_REPO` and
+   `GITHUB_TOKEN`.
+3. Start it. Its log says what each pass did; the first one pushes every document.
+4. With *Auto Update Applications*, it is updated with Overseer, from its own `:latest` tag.
+
+## With Docker Compose
+
+```yaml
+  overseer-git-sync:
+    image: ghcr.io/axelstrem/overseer-git-sync:latest
+    restart: unless-stopped
+    volumes:
+      - /mnt/user/appdata/overseer/documents:/data
+    environment:
+      PUID: "99"
+      PGID: "100"
+      GITHUB_REPO: you/overseer-documents
+      GITHUB_TOKEN: ${GITHUB_TOKEN}
+      SYNC_EVERY_MINUTES: "15"
+```
+
+## By hand
+
+`docker exec overseer-git-sync python -m overseer_git_sync once` makes one pass now and exits with
+1 if anything went wrong. A pass started while another runs waits for it.
+
+## Developing
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+The tests sync against bare repositories on disk. A tag `v<version>`, matching `pyproject.toml`,
+builds the image, tries it, and pushes it to `ghcr.io/axelstrem/overseer-git-sync`.

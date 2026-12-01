@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<!-- An Unraid template for overseer-git-sync. Add it on the Docker tab by its address, under
+     Template repositories, beside Overseer's; README.md says how. -->
+<Container version="2">
+  <Name>overseer-git-sync</Name>
+  <Repository>ghcr.io/axelstrem/overseer-git-sync:latest</Repository>
+  <Registry>https://github.com/AxelStrem/overseer-git-sync/pkgs/container/overseer-git-sync</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/AxelStrem/overseer-git-sync/issues</Support>
+  <Project>https://github.com/AxelStrem/overseer-git-sync</Project>
+  <Overview>Keeps Overseer's documents in step with a GitHub repository: every few minutes it records what changed in the documents folder, takes in what was pushed to the repository, and pushes the history back. On its first start it commits the documents already there - nothing is erased - and pushes them to the repository, which may be empty. Give it the same Documents folder, PUID and PGID as Overseer, the repository, and a token that may write to it.</Overview>
+  <Category>Backup: Productivity: Tools:</Category>
+  <WebUI/>
+  <TemplateURL>https://raw.githubusercontent.com/AxelStrem/overseer-git-sync/main/docker/unraid/overseer-git-sync.xml</TemplateURL>
+  <ExtraParams/>
+  <PostArgs/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>Overseer, with its Documents folder.</Requires>
+  <Config Name="Documents" Target="/data" Default="/mnt/user/appdata/overseer/documents" Mode="rw" Description="Overseer's Documents folder: the same path as in Overseer's template." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/overseer/documents</Config>
+  <Config Name="GITHUB_REPO" Target="GITHUB_REPO" Default="" Mode="" Description="The repository to sync with, as owner/repo or its address. Empty, or holding only a README, on the first start." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="GITHUB_TOKEN" Target="GITHUB_TOKEN" Default="" Mode="" Description="A fine-grained token for that repository alone, with Contents: Read and write. Never written to disk." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="SYNC_EVERY_MINUTES" Target="SYNC_EVERY_MINUTES" Default="15" Mode="" Description="Minutes between syncs." Type="Variable" Display="always" Required="true" Mask="false">15</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="The user id the sync runs as: the same as Overseer's. Never 0." Type="Variable" Display="always" Required="true" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="The group id: the same as Overseer's." Type="Variable" Display="always" Required="true" Mask="false">100</Config>
+  <Config Name="TZ" Target="TZ" Default="Etc/UTC" Mode="" Description="The time zone commit messages are written in." Type="Variable" Display="always" Required="true" Mask="false">Etc/UTC</Config>
+  <Config Name="GIT_BRANCH" Target="GIT_BRANCH" Default="main" Mode="" Description="The branch to sync with." Type="Variable" Display="advanced" Required="false" Mask="false">main</Config>
+</Container>

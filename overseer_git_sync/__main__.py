@@ -1,0 +1,82 @@
+"""Run the sync: `python -m overseer_git_sync` loops for as long as the container runs, and
+`python -m overseer_git_sync once` makes one pass and says how it went, for a person at a shell.
+
+Everything it needs comes from the environment - see README.md."""
+
+from __future__ import annotations
+
+import logging
+import os
+import signal
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from .sync import TOKEN_VARIABLE, SyncError, redacted, remote_url, sync
+
+log = logging.getLogger("overseer_git_sync")
+
+#: Secrebot's own sync runs every quarter of an hour.
+DEFAULT_MINUTES = 15.0
+
+
+@dataclass
+class Settings:
+    documents: Path
+    url: str | None
+    branch: str
+    minutes: float
+
+
+def settings(environ: dict[str, str] | os._Environ = os.environ) -> Settings:
+    """What the environment asks for, or SyncError saying what is wrong with it."""
+    documents = Path(environ.get("SYNC_DOCUMENTS") or "/data")
+    if not documents.is_dir():
+        raise SyncError(f"{documents} is not a folder: mount Overseer's documents there")
+    address = (environ.get("GITHUB_REPO") or "").strip()
+    url = remote_url(address) if address else None
+    if url and url.startswith("https://") and not environ.get(TOKEN_VARIABLE):
+        raise SyncError(f"{TOKEN_VARIABLE} is empty: a token with read and write access to the "
+                        f"repository's contents is needed to push to it")
+    raw = (environ.get("SYNC_EVERY_MINUTES") or "").strip()
+    try:
+        minutes = float(raw) if raw else DEFAULT_MINUTES
+    except ValueError:
+        raise SyncError(f"SYNC_EVERY_MINUTES is {raw!r}, not a number of minutes") from None
+    if minutes <= 0:
+        raise SyncError("SYNC_EVERY_MINUTES must be more than 0")
+    return Settings(documents, url, (environ.get("GIT_BRANCH") or "main").strip(), minutes)
+
+
+def main(argv: list[str]) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S")
+    try:
+        chosen = settings()
+    except SyncError as e:
+        log.error("%s", redacted(str(e)))
+        return 2
+    if not chosen.url:
+        log.warning("GITHUB_REPO is empty: the documents are kept in a local history only")
+
+    if argv[1:2] == ["once"]:
+        outcome = sync(chosen.documents, chosen.url, chosen.branch)
+        return 1 if outcome.trouble else 0
+
+    stopping = threading.Event()
+    for name in ("SIGTERM", "SIGINT"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: stopping.set())
+    log.info("syncing %s with %s every %g minutes", chosen.documents,
+             redacted(chosen.url or "no remote"), chosen.minutes)
+    while not stopping.is_set():
+        # A pass is never cut short by a stop: it ends, and the loop with it.
+        sync(chosen.documents, chosen.url, chosen.branch)
+        stopping.wait(chosen.minutes * 60)
+    log.info("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

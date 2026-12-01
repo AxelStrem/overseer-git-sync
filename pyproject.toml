@@ -1,0 +1,12 @@
+[project]
+name = "overseer-git-sync"
+version = "0.1.0"
+description = "Keeps an Overseer server's documents folder in step with a Git remote"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,99 @@
+# The container image, for linux/amd64, pushed to ghcr.io/<owner>/overseer-git-sync on a tag
+# v<version> as :<version> and :latest. Run by hand it builds and tries the same and pushes
+# nothing. The tag must be `v` + the version in pyproject.toml.
+#
+# Tried before it is pushed, started as Unraid starts it: in a folder of documents beside an
+# empty repository, it must commit them as 99, leave every file as it was, and push them.
+
+name: Image
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version, and check the tag names it
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but pyproject.toml says $version: tag v$version, or raise the version." >&2
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the image for this runner
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: overseer-git-sync:try
+          cache-to: type=gha,mode=max
+          cache-from: type=gha
+
+      - name: Try the image
+        run: |
+          set -eu
+          data="$RUNNER_TEMP/data"
+          remote="$RUNNER_TEMP/remote.git"
+          mkdir -p "$data/ap31"
+          printf 'int answer = 42\n' > "$data/ap31/tracker.os"
+          printf 'string zone = "UTC"\n' > "$data/settings.os"
+          sudo chown -R 99:100 "$data"
+          git init --bare -q -b main "$remote"
+          sudo chown -R 99:100 "$remote"
+          docker run --rm -v "$data:/data" -v "$remote:/remote.git" \
+            -e PUID=99 -e PGID=100 -e GITHUB_REPO=/remote.git \
+            overseer-git-sync:try once
+          fail() { echo "image: $*" >&2; exit 1; }
+          [ "$(cat "$data/ap31/tracker.os")" = "int answer = 42" ] || fail "a document was changed"
+          [ "$(stat -c %u "$data/.git")" = "99" ] || fail "the history does not belong to 99"
+          sudo git -c safe.directory='*' -C "$remote" show main:ap31/tracker.os | grep -q 42 \
+            || fail "the document did not reach the repository"
+          echo "image: committed the documents as 99, changed none, and pushed them."
+
+      - name: Log in to the GitHub container registry
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Name the image
+        id: names
+        run: |
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/$owner/overseer-git-sync" >> "$GITHUB_OUTPUT"
+
+      - name: Push the image, for amd64
+        if: github.ref_type == 'tag'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.names.outputs.image }}:${{ steps.version.outputs.version }}
+            ${{ steps.names.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.description=Keeps an Overseer server's documents in step with a Git remote
+          cache-from: type=gha
