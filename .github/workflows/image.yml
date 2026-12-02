@@ -1,15 +1,17 @@
 # The container image, for linux/amd64, pushed to ghcr.io/<owner>/overseer-git-sync on a tag
-# v<version> as :<version> and :latest. Run by hand it builds and tries the same and pushes
-# nothing. The tag must be `v` + the version in pyproject.toml.
+# v<version> as :<version> and :latest. On a push to main, or run by hand, it builds and tries the
+# same and pushes nothing. The tag must be `v` + the version in pyproject.toml.
 #
 # Tried before it is pushed, started as Unraid starts it: in a folder of documents beside an
-# empty repository, it must commit them as 99, leave every file as it was, and push them.
+# empty repository, it must commit them as 99, leave every file as it was, and push them. Then
+# docker/compose.yaml is started beside Overseer's image, and must sync both ways.
 
 name: Image
 
 on:
   push:
     tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -67,6 +69,80 @@ jobs:
           sudo git -c safe.directory='*' -C "$remote" show main:ap31/tracker.os | grep -q 42 \
             || fail "the document did not reach the repository"
           echo "image: committed the documents as 99, changed none, and pushed them."
+
+      # docker/compose.yaml as it ships, beside Overseer's own image: the documents reach the
+      # repository, what is pushed to it reaches the folder, and Overseer serves meanwhile. Only
+      # the sync's image (the one just built) and the repository are swapped in, by an override.
+      - name: Try the stack with Compose
+        run: |
+          set -eu
+          stack="$RUNNER_TEMP/stack"
+          remote="$RUNNER_TEMP/stack-remote.git"
+          mkdir -p "$stack/documents/ap31" "$stack/config" "$stack/cache"
+          printf 'int answer = 42\n' > "$stack/documents/ap31/tracker.os"
+          git init --bare -q -b main "$remote"
+          sudo chown -R 99:100 "$stack" "$remote"
+          {
+            echo "OVERSEER_TOKEN=$(openssl rand -hex 32)"
+            echo "OVERSEER_ADMIN=tester"
+            echo "GITHUB_REPO=/remote.git"
+            echo "GITHUB_TOKEN=unused"
+            echo "DOCUMENTS=$stack/documents"
+            echo "OVERSEER_CONFIG=$stack/config"
+            echo "OVERSEER_CACHE=$stack/cache"
+            echo "PUID=99"
+            echo "PGID=100"
+            echo "SYNC_EVERY_MINUTES=1"
+          } > "$stack/.env"
+          cat > "$stack/override.yaml" <<YAML
+          services:
+            overseer-git-sync:
+              image: overseer-git-sync:try
+              pull_policy: never
+              volumes:
+                - $remote:/remote.git
+          YAML
+          compose() {
+            docker compose --project-directory "$stack" --env-file "$stack/.env" \
+              -f docker/compose.yaml -f "$stack/override.yaml" "$@"
+          }
+          fail() {
+            echo "stack: $*" >&2
+            compose ps -a || true
+            compose logs --no-color || true
+            compose down || true
+            exit 1
+          }
+          in_remote() { sudo git -c safe.directory='*' --git-dir="$remote" "$@"; }
+          # Within a pass or two of the minute between them.
+          answers() { [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4747/)" != "000" ]; }
+          wait_for() {
+            for _ in $(seq 1 75); do
+              if eval "$1" >/dev/null 2>&1; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+
+          compose up -d --quiet-pull
+          wait_for answers || fail "Overseer did not answer on 4747"
+          wait_for 'in_remote show main:ap31/tracker.os | grep -q 42' \
+            || fail "the documents did not reach the repository"
+          [ "$(cat "$stack/documents/ap31/tracker.os")" = "int answer = 42" ] || fail "a document was changed"
+
+          work="$RUNNER_TEMP/stack-work"
+          sudo git -c safe.directory='*' clone -q "$remote" "$work"
+          printf 'string from = "a laptop"\n' | sudo tee "$work/ap31/laptop.os" >/dev/null
+          sudo git -C "$work" -c safe.directory='*' -c user.name=ci -c user.email=ci@localhost add -A
+          sudo git -C "$work" -c safe.directory='*' -c user.name=ci -c user.email=ci@localhost commit -q -m "from a laptop"
+          sudo git -C "$work" -c safe.directory='*' push -q origin main
+          wait_for 'grep -q laptop "$stack/documents/ap31/laptop.os"' \
+            || fail "what was pushed to the repository did not reach the folder"
+          [ "$(stat -c %u "$stack/documents/ap31/laptop.os")" = "99" ] || fail "the pulled document does not belong to 99"
+          answers || fail "Overseer stopped answering"
+
+          compose down
+          echo "stack: under Compose, the documents were pushed, a pushed one was pulled, and Overseer served throughout."
 
       - name: Log in to the GitHub container registry
         if: github.ref_type == 'tag'

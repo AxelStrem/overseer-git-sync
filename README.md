@@ -82,6 +82,22 @@ in the template's masked field, not in `GITHUB_REPO`.
 
 ## With Docker Compose
 
+[`docker/compose.yaml`](docker/compose.yaml) runs Overseer and the sync as one stack, sharing the
+documents folder. Download it and [`docker/.env.example`](docker/.env.example) into a folder,
+then:
+
+```bash
+cp .env.example .env    # fill in the Overseer token and admin, GITHUB_REPO and GITHUB_TOKEN
+docker compose up -d
+docker compose logs -f overseer-git-sync
+```
+
+`DOCUMENTS` in `.env` is where the documents live on the host, `./documents` unless you change it.
+`PUID` and `PGID` are the user both containers run as, and that folder should belong to that user.
+`docker compose pull && docker compose up -d` updates both.
+
+Overseer already running some other way? Add only the sync to its stack:
+
 ```yaml
   overseer-git-sync:
     image: ghcr.io/axelstrem/overseer-git-sync:latest

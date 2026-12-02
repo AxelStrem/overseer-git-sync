@@ -1,0 +1,51 @@
+# Overseer and overseer-git-sync as one stack, sharing the documents folder.
+#
+#   cp .env.example .env      # then fill it in
+#   docker compose up -d
+#   docker compose logs -f overseer-git-sync
+#
+# Updating both: docker compose pull && docker compose up -d
+#
+# Already running Overseer some other way? Keep only the overseer-git-sync service, and point
+# DOCUMENTS at the folder Overseer has at /data.
+name: overseer
+
+services:
+  overseer:
+    image: ghcr.io/axelstrem/overseer:latest
+    container_name: overseer
+    restart: unless-stopped
+    ports:
+      - "4747:4747"
+    volumes:
+      - ${DOCUMENTS:-./documents}:/data
+      # The accounts file, kept out of the documents and so out of the repository.
+      - ${OVERSEER_CONFIG:-./config}:/config
+      - ${OVERSEER_CACHE:-./cache}:/cache
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      OVERSEER_TOKEN: ${OVERSEER_TOKEN:?set OVERSEER_TOKEN in .env}
+      OVERSEER_ACCOUNTS: /config/accounts.json
+      OVERSEER_ADMIN: ${OVERSEER_ADMIN:?set OVERSEER_ADMIN in .env}
+      OVERSEER_DISK_CACHE: /cache
+
+  overseer-git-sync:
+    image: ghcr.io/axelstrem/overseer-git-sync:latest
+    container_name: overseer-git-sync
+    restart: unless-stopped
+    depends_on:
+      - overseer
+    volumes:
+      # The same folder as Overseer's /data.
+      - ${DOCUMENTS:-./documents}:/data
+    environment:
+      # The same user as Overseer, so each can write what the other wrote.
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      GITHUB_REPO: ${GITHUB_REPO:?set GITHUB_REPO in .env}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN in .env}
+      SYNC_EVERY_MINUTES: ${SYNC_EVERY_MINUTES:-15}
+      GIT_BRANCH: ${GIT_BRANCH:-main}
