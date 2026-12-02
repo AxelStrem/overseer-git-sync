@@ -8,10 +8,10 @@ WORKDIR /app
 COPY overseer_git_sync ./overseer_git_sync
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 755 /usr/local/bin/entrypoint.sh \
-    && useradd --system --uid 1000 --user-group --home-dir /app sync
+    && useradd --system --uid 1000 --user-group --home-dir /app gitsync
 
 ENV PYTHONUNBUFFERED=1 \
     SYNC_DOCUMENTS=/data \
-    RUN_AS=sync
+    RUN_AS=gitsync
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

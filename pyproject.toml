@@ -1,6 +1,6 @@
 [project]
 name = "overseer-git-sync"
-version = "0.1.0"
+version = "0.1.1"
 description = "Keeps an Overseer server's documents folder in step with a Git remote"
 requires-python = ">=3.11"
 dependencies = []
