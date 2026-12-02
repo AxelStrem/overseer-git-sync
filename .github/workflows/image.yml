@@ -60,10 +60,12 @@ jobs:
           sudo chown -R 99:100 "$data"
           git init --bare -q -b main "$remote"
           sudo chown -R 99:100 "$remote"
+          # As annotations, which a public run shows to anyone; the log needs signing in.
+          fail() { echo "::error title=Try the image::$*"; exit 1; }
           docker run --rm -v "$data:/data" -v "$remote:/remote.git" \
             -e PUID=99 -e PGID=100 -e GITHUB_REPO=/remote.git \
-            overseer-git-sync:try once
-          fail() { echo "image: $*" >&2; exit 1; }
+            overseer-git-sync:try once > "$RUNNER_TEMP/once.log" 2>&1 \
+            || fail "the pass failed: $(tail -n 15 "$RUNNER_TEMP/once.log" | paste -sd '|' -)"
           [ "$(cat "$data/ap31/tracker.os")" = "int answer = 42" ] || fail "a document was changed"
           [ "$(stat -c %u "$data/.git")" = "99" ] || fail "the history does not belong to 99"
           sudo git -c safe.directory='*' -C "$remote" show main:ap31/tracker.os | grep -q 42 \
@@ -106,10 +108,13 @@ jobs:
             docker compose --project-directory "$stack" --env-file "$stack/.env" \
               -f docker/compose.yaml -f "$stack/override.yaml" "$@"
           }
+          # As annotations, which a public run shows to anyone; the log needs signing in.
           fail() {
-            echo "stack: $*" >&2
-            compose ps -a || true
-            compose logs --no-color || true
+            echo "::error title=Try the stack::$*"
+            for service in overseer overseer-git-sync; do
+              echo "::error title=$service log::$(compose logs --no-color --tail 25 "$service" 2>&1 | paste -sd '|' -)"
+            done
+            echo "::error title=containers::$(compose ps -a 2>&1 | paste -sd '|' -)"
             compose down || true
             exit 1
           }
@@ -124,7 +129,8 @@ jobs:
             return 1
           }
 
-          compose up -d --quiet-pull
+          compose up -d --quiet-pull > "$RUNNER_TEMP/up.log" 2>&1 \
+            || fail "compose up failed: $(tail -n 15 "$RUNNER_TEMP/up.log" | paste -sd '|' -)"
           wait_for answers || fail "Overseer did not answer on 4747"
           wait_for 'in_remote show main:ap31/tracker.os | grep -q 42' \
             || fail "the documents did not reach the repository"
