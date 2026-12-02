@@ -83,7 +83,9 @@ jobs:
           mkdir -p "$stack/documents/ap31" "$stack/config" "$stack/cache"
           printf 'int answer = 42\n' > "$stack/documents/ap31/tracker.os"
           git init --bare -q -b main "$remote"
-          sudo chown -R 99:100 "$stack" "$remote"
+          # What the containers write, and only that: .env and the override are written below, as
+          # the runner's own user.
+          sudo chown -R 99:100 "$stack/documents" "$stack/config" "$stack/cache" "$remote"
           {
             echo "OVERSEER_TOKEN=$(openssl rand -hex 32)"
             echo "OVERSEER_ADMIN=tester"
@@ -118,6 +120,7 @@ jobs:
             compose down || true
             exit 1
           }
+          trap 'fail "line $LINENO of the step failed"' ERR
           in_remote() { sudo git -c safe.directory='*' --git-dir="$remote" "$@"; }
           # Within a pass or two of the minute between them.
           answers() { [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4747/)" != "000" ]; }
@@ -142,6 +145,8 @@ jobs:
           sudo git -C "$work" -c safe.directory='*' -c user.name=ci -c user.email=ci@localhost add -A
           sudo git -C "$work" -c safe.directory='*' -c user.name=ci -c user.email=ci@localhost commit -q -m "from a laptop"
           sudo git -C "$work" -c safe.directory='*' push -q origin main
+          # Pushed as root: the sync, as 99, pushes there next.
+          sudo chown -R 99:100 "$remote"
           wait_for 'grep -q laptop "$stack/documents/ap31/laptop.os"' \
             || fail "what was pushed to the repository did not reach the folder"
           [ "$(stat -c %u "$stack/documents/ap31/laptop.os")" = "99" ] || fail "the pulled document does not belong to 99"
