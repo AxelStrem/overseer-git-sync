@@ -205,24 +205,76 @@ def test_a_history_the_sync_starts_is_sha1_whatever_gits_default(documents: Path
     assert git(documents, "rev-parse", "--show-object-format").strip() == "sha1"
 
 
-def test_a_sha256_history_that_cannot_push_says_so_in_plain_words(documents: Path,
-                                                                  remote: Path, caplog):
-    git(documents, "init", "-q", "--object-format=sha256")
+def sha256_history(directory: Path) -> None:
+    """A history as a git that defaults to SHA-256 makes it, with the documents in it."""
+    git(directory, "init", "-q", "--object-format=sha256", "-b", "main")
+    git(directory, "-c", "user.name=x", "-c", "user.email=x@localhost", "add", "-A")
+    git(directory, "-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "-qm", "old")
+
+
+def object_format(directory: Path) -> str:
+    return git(directory, "rev-parse", "--show-object-format").strip()
+
+
+def test_a_sha256_history_beside_a_sha1_remote_is_started_over_and_pushes(documents: Path,
+                                                                           remote: Path, caplog):
+    sha256_history(documents)
+    with caplog.at_level(logging.WARNING):
+        outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert object_format(documents) == "sha1"
+    assert {"ap31/tracker.os", "settings.os", "ap31/images/shot.png"} <= files_on(remote)
+    assert (documents / "ap31" / "tracker.os").read_text(encoding="utf-8") == TRACKER
+    assert "sha256" in caplog.text and "sha1" in caplog.text
+    assert sync(documents, str(remote)).trouble is None
+
+
+def test_a_sha256_history_beside_a_sha1_remote_with_documents_keeps_both(documents: Path,
+                                                                          remote: Path,
+                                                                          tmp_path: Path):
+    laptop = clone(remote, tmp_path / "laptop")
+    write(laptop / "README.md", "the documents\n")
+    git(laptop, "add", "-A")
+    git(laptop, "commit", "-qm", "a readme")
+    git(laptop, "push", "-q", "origin", "HEAD:main")
+    sha256_history(documents)
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert (documents / "README.md").exists()
+    assert {"README.md", "ap31/tracker.os"} <= files_on(remote)
+
+
+def test_a_sha256_history_beside_a_sha256_remote_is_kept(documents: Path, tmp_path: Path):
+    bare = tmp_path / "remote256.git"
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", "--object-format=sha256",
+                    str(bare)], check=True)
+    sha256_history(documents)
+    old = git(documents, "rev-parse", "HEAD").strip()
+    outcome = sync(documents, str(bare))
+    assert outcome.pushed, outcome.trouble
+    assert object_format(documents) == "sha256"
+    git(documents, "merge-base", "--is-ancestor", old, "HEAD")
+
+
+def test_a_sha256_history_is_kept_while_the_remote_cannot_be_reached(documents: Path,
+                                                                      tmp_path: Path):
+    sha256_history(documents)
+    old = git(documents, "rev-parse", "HEAD").strip()
+    assert not sync(documents, str(tmp_path / "nowhere.git")).pushed
+    assert object_format(documents) == "sha256"
+    git(documents, "merge-base", "--is-ancestor", old, "HEAD")
+
+
+def test_a_sha256_history_beside_a_remote_that_does_not_say_its_format_says_so(
+        documents: Path, remote: Path, caplog, monkeypatch):
+    monkeypatch.setattr(s, "_remote_object_format", lambda directory, url: None)
+    sha256_history(documents)
     with caplog.at_level(logging.ERROR):
         outcome = sync(documents, str(remote))
-    assert outcome.changed and not outcome.pushed
+    assert not outcome.pushed
     assert outcome.failed_at == "push"
     for said in (outcome.trouble, caplog.text):
         assert "sha256" in said and "only SHA-1" in said and "move its .git" in said
-
-
-def test_a_sha256_history_moved_away_is_replaced_by_one_that_pushes(documents: Path,
-                                                                     remote: Path, tmp_path: Path):
-    git(documents, "init", "-q", "--object-format=sha256")
-    assert not sync(documents, str(remote)).pushed
-    (documents / ".git").rename(tmp_path / "old.git")
-    assert sync(documents, str(remote)).pushed
-    assert "ap31/tracker.os" in files_on(remote)
 
 
 def test_without_a_remote_the_history_is_kept_locally(documents: Path):

@@ -53,9 +53,13 @@ gone by the next push, the commits not yet pushed are folded into one without it
 that large, the push fails until it is made smaller.
 
 The history the sync starts is SHA-1, the only format GitHub and most hosts take. A folder that
-already had a SHA-256 history (`git rev-parse --show-object-format` says which) can never be
-pushed to them, and the log says so. Stop the sync, move the folder's `.git` somewhere else, and
-start it again: it starts a SHA-1 history from the documents as they are, and pushes them.
+already had a history in another format (`git rev-parse --show-object-format` says which) could
+never push it to them. When the remote says it takes another format than the folder's history,
+the sync deletes that history - none of it ever reached the remote - and starts one in the
+remote's format from the documents as they are, merges in what the remote holds, and pushes. The
+log says so; no document is touched. A remote that does not say its format leaves the history as
+it is, and a push that fails for it says so in the log: stop the sync, move the folder's `.git`
+somewhere else, and start it again.
 
 ## Settings
 

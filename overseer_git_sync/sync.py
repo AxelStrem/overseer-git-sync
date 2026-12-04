@@ -7,13 +7,15 @@ changed under it within a couple of seconds, so a pull into the folder needs not
 
 The rules every pass keeps:
 
-- Nothing in the folder is ever thrown away. A first start in a folder full of documents commits
+- No document in the folder is ever thrown away. A first start in a folder full of documents commits
   them; a merge either settles into documents the server can read or is undone.
 - The token never touches the disk. Git asks for it through a credential helper that reads it
   from the environment, and every message git writes is redacted before it is logged.
 - The history is packed as it grows, so it never fills the disk the documents live on.
-- A history the sync starts is SHA-1, the one format every host takes. A folder whose history
-  is in another, and so cannot be pushed, is told so in plain words with what to do.
+- A history the sync starts is SHA-1, the one format every host takes. A history in another
+  format than the remote says it takes never reached it and never can, so it is deleted and a
+  new one started from the documents as they stand; the documents are untouched. Where the
+  remote does not say, a push that fails for it is told so in plain words with what to do.
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -69,6 +73,9 @@ PACKS_MOST = 20
 #: How long a pass waits for another to finish, and when a lock left behind is taken as dead.
 WAIT_FOR_ANOTHER_PASS = 120.0
 LOCK_ABANDONED_AFTER = 600.0
+
+#: The file a pass holds the history by, in `.git` once there is one.
+LOCK_NAME = "overseer-git-sync.lock"
 
 #: Long enough that no line of a document starts with one, so a marker is never taken for text.
 MARKER_SIZE = 32
@@ -143,7 +150,7 @@ def credential_arguments() -> list[str]:
 # -- git ---------------------------------------------------------------------------------------
 
 def _git(directory: Path, *args: str, check: bool = True, input: str | None = None,
-         timeout: float = 120) -> subprocess.CompletedProcess:
+         timeout: float = 120, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     # `safe.directory` because the folder is a mounted volume, which often belongs to another user
     # than the one this runs as, and git then refuses the repository in words that lead nowhere.
     try:
@@ -155,7 +162,7 @@ def _git(directory: Path, *args: str, check: bool = True, input: str | None = No
             text=True,
             input=input,
             timeout=timeout,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
         )
     except subprocess.TimeoutExpired:
         raise SyncError(f"git {args[0]} took longer than {timeout:.0f} s") from None
@@ -182,6 +189,25 @@ def _object_format(directory: Path) -> str:
     """The history's object format, `sha1` or `sha256`; `sha1` when git cannot say."""
     found = _git(directory, "rev-parse", "--show-object-format", check=False).stdout.strip()
     return found or "sha1"
+
+
+#: The format a remote advertises, as git's packet trace shows it arriving: `ls-remote< ...` from
+#: a local remote, `git< ...` over HTTPS.
+_ADVERTISED_FORMAT = re.compile(r"<\s*object-format=(sha1|sha256)\b")
+
+
+def _remote_object_format(directory: Path, url: str) -> str | None:
+    """The object format the remote takes, as it says itself in protocol v2 - an empty remote
+    too - or None when it cannot be reached or does not say.
+
+    The trace is read here and never logged: it is the whole conversation with the remote."""
+    try:
+        found = _git(directory, "-c", "protocol.version=2", "ls-remote", "--heads", url,
+                     check=False, env={"GIT_TRACE_PACKET": "1"})
+    except SyncError:
+        return None
+    advertised = _ADVERTISED_FORMAT.search(found.stderr)
+    return advertised.group(1) if advertised else None
 
 
 def _changed_between(directory: Path, before: str | None, after: str) -> list[str]:
@@ -211,17 +237,66 @@ def ensure_repository(directory: Path, branch: str = "main", name: str = "Overse
         if (parent / ".git").exists():
             raise SyncError(f"{directory} is inside the repository at {parent}; mount the "
                             f"documents folder itself, or that one")
-    # SHA-1 by name: GitHub and most hosts take nothing else, and a history in another format can
-    # never be pushed to them, so neither the host's git settings nor a later git's default may
-    # choose it.
-    _git(directory, "init", "--quiet", "--object-format=sha1")
+    _start_history(directory, branch, name, email)
+    return True
+
+
+def _start_history(directory: Path, branch: str, name: str, email: str,
+                   object_format: str = "sha1") -> None:
+    # SHA-1 unless the remote says otherwise: GitHub and most hosts take nothing else, and a
+    # history in another format can never be pushed to them, so neither the host's git settings
+    # nor a later git's default may choose it.
+    _git(directory, "init", "--quiet", f"--object-format={object_format}")
     _git(directory, "config", "user.name", name)
     _git(directory, "config", "user.email", email)
     _git(directory, "checkout", "-q", "-B", branch)
     _write_once(directory / ".gitattributes", ATTRIBUTES, "merge=union")
     _write_once(directory / ".gitignore", IGNORED, "overseer-cache/")
     log.info("started keeping a history of %s", directory)
+
+
+def match_remote_format(directory: Path, url: str, branch: str = "main") -> bool:
+    """Start the history over in the remote's format when it is in another. Returns whether it
+    was started over.
+
+    Nothing in such a history ever reached the remote, and nothing can, so nothing there depends
+    on it; the documents are files in the folder and stay as they are. The next pass records them
+    into the new history and merges in what the remote holds, as on a first start. A remote that
+    cannot be reached, or does not say its format, leaves the history alone."""
+    directory = Path(directory)
+    if not (directory / ".git").is_dir():
+        return False
+    ours = _object_format(directory)
+    theirs = _remote_object_format(directory, url)
+    if theirs is None or theirs == ours:
+        return False
+    log.warning("the folder's history is %s and the remote takes only %s, so it could never be "
+                "pushed; deleting it and starting a %s history from the documents as they stand",
+                ours, theirs, theirs)
+    name = _git(directory, "config", "user.name", check=False).stdout.strip() or "Overseer sync"
+    email = (_git(directory, "config", "user.email", check=False).stdout.strip()
+             or "overseer-git-sync@localhost")
+    # Everything but this pass's own lock, so no other pass starts while the history is rebuilt.
+    for entry in (directory / ".git").iterdir():
+        if entry.name == LOCK_NAME:
+            continue
+        _delete(entry)
+    _start_history(directory, branch, name, email, theirs)
     return True
+
+
+def _delete(path: Path) -> None:
+    """A file or a folder and all in it. Git makes its objects read-only, which stops their
+    deletion on some systems, so each is made writable first."""
+    if path.is_dir() and not path.is_symlink():
+        for inner, _, files in os.walk(path):
+            for name in files:
+                os.chmod(os.path.join(inner, name), stat.S_IWRITE | stat.S_IREAD)
+        shutil.rmtree(path)
+    else:
+        if not path.is_symlink():
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        path.unlink()
 
 
 def _write_once(file: Path, text: str, said_by: str) -> None:
@@ -543,7 +618,7 @@ class Outcome:
 def _one_pass_at_a_time(directory: Path, wait: float = WAIT_FOR_ANOTHER_PASS):
     """Hold the history for one pass: the loop's, or one asked for by hand beside it. A file made
     only if it is not there already, which every system makes atomic."""
-    lock = (directory / ".git" if (directory / ".git").is_dir() else directory) / "overseer-git-sync.lock"
+    lock = (directory / ".git" if (directory / ".git").is_dir() else directory) / LOCK_NAME
     deadline = time.monotonic() + wait
     while True:
         try:
@@ -592,6 +667,8 @@ def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
             # Not reached now, then merged in by a later pass: a fresh folder takes everything.
             log.error("could not take the documents from the remote: %s", redacted(str(e))[:300])
     try:
+        if url and not seeded:
+            match_remote_format(directory, url, branch)
         if (directory / ".git").exists():
             pack_history(directory)
         changed = commit(directory, branch=branch)
