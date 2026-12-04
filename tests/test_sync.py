@@ -199,6 +199,32 @@ def test_a_remote_that_cannot_be_reached_still_records_and_says_so(documents: Pa
     assert git(documents, "log", "--oneline").strip()
 
 
+def test_a_history_the_sync_starts_is_sha1_whatever_gits_default(documents: Path, monkeypatch):
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
+    sync(documents, None)
+    assert git(documents, "rev-parse", "--show-object-format").strip() == "sha1"
+
+
+def test_a_sha256_history_that_cannot_push_says_so_in_plain_words(documents: Path,
+                                                                  remote: Path, caplog):
+    git(documents, "init", "-q", "--object-format=sha256")
+    with caplog.at_level(logging.ERROR):
+        outcome = sync(documents, str(remote))
+    assert outcome.changed and not outcome.pushed
+    assert outcome.failed_at == "push"
+    for said in (outcome.trouble, caplog.text):
+        assert "sha256" in said and "only SHA-1" in said and "move its .git" in said
+
+
+def test_a_sha256_history_moved_away_is_replaced_by_one_that_pushes(documents: Path,
+                                                                     remote: Path, tmp_path: Path):
+    git(documents, "init", "-q", "--object-format=sha256")
+    assert not sync(documents, str(remote)).pushed
+    (documents / ".git").rename(tmp_path / "old.git")
+    assert sync(documents, str(remote)).pushed
+    assert "ap31/tracker.os" in files_on(remote)
+
+
 def test_without_a_remote_the_history_is_kept_locally(documents: Path):
     outcome = sync(documents, None)
     assert outcome.changed and outcome.trouble is None

@@ -12,6 +12,8 @@ The rules every pass keeps:
 - The token never touches the disk. Git asks for it through a credential helper that reads it
   from the environment, and every message git writes is redacted before it is logged.
 - The history is packed as it grows, so it never fills the disk the documents live on.
+- A history the sync starts is SHA-1, the one format every host takes. A folder whose history
+  is in another, and so cannot be pushed, is told so in plain words with what to do.
 """
 
 from __future__ import annotations
@@ -176,6 +178,12 @@ def _head(directory: Path, name: str = "HEAD") -> str | None:
     return found or None
 
 
+def _object_format(directory: Path) -> str:
+    """The history's object format, `sha1` or `sha256`; `sha1` when git cannot say."""
+    found = _git(directory, "rev-parse", "--show-object-format", check=False).stdout.strip()
+    return found or "sha1"
+
+
 def _changed_between(directory: Path, before: str | None, after: str) -> list[str]:
     """The files that differ between two commits; everything there is, when there was nothing."""
     if before is None:
@@ -203,7 +211,10 @@ def ensure_repository(directory: Path, branch: str = "main", name: str = "Overse
         if (parent / ".git").exists():
             raise SyncError(f"{directory} is inside the repository at {parent}; mount the "
                             f"documents folder itself, or that one")
-    _git(directory, "init", "--quiet")
+    # SHA-1 by name: GitHub and most hosts take nothing else, and a history in another format can
+    # never be pushed to them, so neither the host's git settings nor a later git's default may
+    # choose it.
+    _git(directory, "init", "--quiet", "--object-format=sha1")
     _git(directory, "config", "user.name", name)
     _git(directory, "config", "user.email", email)
     _git(directory, "checkout", "-q", "-B", branch)
@@ -623,11 +634,19 @@ def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
             _forget_what_was_folded(directory)
     except SyncError as e:
         if not failed_at:
-            log.error("recorded the documents, but could not push them: %s", redacted(str(e))[:300])
+            fmt = _object_format(directory)
+            if fmt != "sha1":
+                # Git's own words for this vary with the transport and never say what to do.
+                e = SyncError(f"the folder's history is {fmt}, and most hosts, GitHub among "
+                              f"them, take only SHA-1, so it cannot be pushed. Stop the sync, "
+                              f"move its .git out of the documents folder, and start it again: "
+                              f"it starts a SHA-1 history from the documents and pushes them. "
+                              f"{e}")
+            log.error("recorded the documents, but could not push them: %s", redacted(str(e))[:500])
         return Outcome(changed=changed, seeded=seeded, took_in=took_in, overruled=overruled,
                        folded=folded, failed_at=failed_at or "push",
                        trouble=trouble or f"the history is not reaching the remote: "
-                                          f"{redacted(str(e))[:200]}")
+                                          f"{redacted(str(e))[:500]}")
     sent = _changed_between(directory, had, "HEAD")
     if sent:
         log.info("pushed %d changed file%s", len(sent), "" if len(sent) == 1 else "s")

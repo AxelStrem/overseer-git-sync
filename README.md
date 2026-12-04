@@ -52,6 +52,11 @@ GitHub refuses a file over 100 MB anywhere in the history. If one was committed 
 gone by the next push, the commits not yet pushed are folded into one without it. If it is still
 that large, the push fails until it is made smaller.
 
+The history the sync starts is SHA-1, the only format GitHub and most hosts take. A folder that
+already had a SHA-256 history (`git rev-parse --show-object-format` says which) can never be
+pushed to them, and the log says so. Stop the sync, move the folder's `.git` somewhere else, and
+start it again: it starts a SHA-1 history from the documents as they are, and pushes them.
+
 ## Settings
 
 | Variable | Default | |
