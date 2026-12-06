@@ -6,7 +6,7 @@
 # image.yml. A dispatch made with the same token does start a run, and a run dispatched on the tag
 # has github.ref_type == 'tag', so it pushes the image exactly as on a tag pushed by hand.
 
-name: Bump
+name: Release
 
 on:
   workflow_dispatch:
