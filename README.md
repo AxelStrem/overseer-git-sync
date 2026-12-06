@@ -135,3 +135,9 @@ python -m pytest
 
 The tests sync against bare repositories on disk. A tag `v<version>`, matching `pyproject.toml`,
 builds the image, tries it, and pushes it to `ghcr.io/axelstrem/overseer-git-sync`.
+
+To release, run the **Bump** workflow from the Actions tab and choose patch, minor or major: it
+raises the version in `pyproject.toml` and `overseer_git_sync/__init__.py`, commits
+`release: <version>` to main, tags it, pushes both, and starts the image on the tag. If main is
+protected against pushes from Actions, it stops and says so. By hand, raise the version in both
+files, commit, tag `v<version>` and push the commit and the tag.

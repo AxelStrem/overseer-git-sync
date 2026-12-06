@@ -1,0 +1,91 @@
+# A release from the Actions tab: Run workflow raises the version (patch, minor or major) in
+# pyproject.toml and overseer_git_sync/__init__.py, commits it to main as `release: <version>`,
+# tags it v<version>, and pushes both.
+#
+# A tag pushed with GITHUB_TOKEN starts no other workflow, so the tag's push alone would not run
+# image.yml. A dispatch made with the same token does start a run, and a run dispatched on the tag
+# has github.ref_type == 'tag', so it pushes the image exactly as on a tag pushed by hand.
+
+name: Bump
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to raise
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Work out the next version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          set -eu
+          current=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+          IFS=. read -r major minor patch <<< "$current"
+          case "$BUMP" in
+            major) next="$((major + 1)).0.0" ;;
+            minor) next="$major.$((minor + 1)).0" ;;
+            *)     next="$major.$minor.$((patch + 1))" ;;
+          esac
+          if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
+            echo "The tag v$next already exists: the version in pyproject.toml ($current) is behind it." >&2
+            exit 1
+          fi
+          echo "Raising $current to $next"
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+
+      - name: Raise it in every file that holds it
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -eu
+          sed -i "0,/^version = \".*\"/s//version = \"$NEXT\"/" pyproject.toml
+          sed -i "s/^__version__ = \".*\"/__version__ = \"$NEXT\"/" overseer_git_sync/__init__.py
+          grep -qx "version = \"$NEXT\"" pyproject.toml \
+            || { echo "pyproject.toml still does not say $NEXT." >&2; exit 1; }
+          grep -qx "__version__ = \"$NEXT\"" overseer_git_sync/__init__.py \
+            || { echo "overseer_git_sync/__init__.py still does not say $NEXT." >&2; exit 1; }
+          git diff --stat
+
+      - name: Commit, tag and push
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "release: $NEXT"
+          git tag "v$NEXT"
+          if ! git push --atomic origin main "v$NEXT"; then
+            echo "GitHub refused the push. If main is protected, allow github-actions to push to it, or give this workflow a token that may." >&2
+            exit 1
+          fi
+
+      - name: Start the image on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          set -eu
+          gh workflow run image.yml --ref "v$NEXT"
+          echo "Released v$NEXT: the Image workflow is running on the tag."
