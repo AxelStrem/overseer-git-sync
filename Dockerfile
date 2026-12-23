@@ -14,4 +14,9 @@ ENV PYTHONUNBUFFERED=1 \
     SYNC_DOCUMENTS=/data \
     RUN_AS=gitsync
 
+# Asked once and believed: the record it reads already counts passes in a row. Docker only shows
+# the answer; it restarts nothing for it.
+HEALTHCHECK --interval=1m --timeout=10s --start-period=1m --retries=1 \
+    CMD ["python", "-m", "overseer_git_sync", "health"]
+
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

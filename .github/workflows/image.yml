@@ -137,6 +137,8 @@ jobs:
           wait_for answers || fail "Overseer did not answer on 4747"
           wait_for 'in_remote show main:ap31/tracker.os | grep -q 42' \
             || fail "the documents did not reach the repository"
+          wait_for '[ "$(docker inspect -f "{{.State.Health.Status}}" overseer-git-sync)" = healthy ]' \
+            || fail "the sync is not healthy: $(docker inspect -f '{{json .State.Health}}' overseer-git-sync)"
           [ "$(cat "$stack/documents/ap31/tracker.os")" = "int answer = 42" ] || fail "a document was changed"
 
           work="$RUNNER_TEMP/stack-work"

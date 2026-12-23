@@ -7,6 +7,8 @@ mind when changing it.
 - `overseer_git_sync/sync.py` is one pass: pack, commit, pull and merge, push. Its rules are in
   the module's docstring, and each is held by a test in `tests/test_sync.py`.
 - `overseer_git_sync/__main__.py` reads the settings from the environment and loops.
+- `overseer_git_sync/health.py` is the record the loop keeps of its passes, and how the image's
+  health check judges it.
 - `docker/` is the image's entrypoint and the Unraid template; `.github/workflows/image.yml`
   builds, tries and pushes the image on a tag.
 

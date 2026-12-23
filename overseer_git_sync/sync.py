@@ -253,8 +253,28 @@ def _git(directory: Path, *args: str, check: bool = True, input: str | None = No
     result.stdout = result.stdout.decode("utf-8", "surrogateescape")
     result.stderr = result.stderr.decode("utf-8", "surrogateescape")
     if check and result.returncode != 0:
-        raise SyncError(f"git {args[0]} failed: {redacted(result.stderr).strip()[:300]}")
+        raise SyncError(f"git {args[0]} failed: {_in_plain_words(result.stderr)}"
+                        f"{redacted(result.stderr).strip()[:300]}")
     return result
+
+
+#: What git and GitHub say when the token is not taken. A push that a rule of the branch refuses
+#: says none of these.
+_TOKEN_REFUSED = re.compile(r"Authentication failed|Invalid username or token|returned error: 403"
+                            r"|Write access to repository not granted|Permission to \S+ denied")
+
+#: GitHub answers so for a private repository the token does not cover, too.
+_NO_REPOSITORY = re.compile(r"Repository not found|repository 'https?://\S+' not found")
+
+
+def _in_plain_words(said: str) -> str:
+    """What to put before git's own words where they do not say what to do about it."""
+    if _TOKEN_REFUSED.search(said):
+        return (f"the remote refuses {TOKEN_VARIABLE}: it may have expired, or lack Contents: "
+                f"Read and write. Git says: ")
+    if _NO_REPOSITORY.search(said):
+        return f"there is no such repository, or {TOKEN_VARIABLE} may not see it. Git says: "
+    return ""
 
 
 def _blob(directory: Path, spec: str) -> bytes | None:
@@ -848,9 +868,9 @@ def sync(directory: Path, url: str | None, branch: str = "main",
         log.info("another pass is holding the history; this one is skipped")
         return Outcome(trouble="another pass was still running", failed_at="busy")
     except TROUBLE as e:
-        log.error("could not work on the documents folder: %s", redacted(str(e))[:300])
+        log.error("could not work on the documents folder: %s", redacted(str(e))[:500])
         return Outcome(trouble=f"could not work on the documents folder: "
-                               f"{redacted(str(e))[:200]}", failed_at="record")
+                               f"{redacted(str(e))[:500]}", failed_at="record")
 
 
 def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
@@ -861,7 +881,7 @@ def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
             seeded = seed_from_remote(directory, url, branch)
         except TROUBLE as e:
             # Not reached now, then merged in by a later pass: a fresh folder takes everything.
-            log.error("could not take the documents from the remote: %s", redacted(str(e))[:300])
+            log.error("could not take the documents from the remote: %s", redacted(str(e))[:500])
     try:
         if (directory / ".git").exists():
             ensure_repository(directory, branch)  # What a pass cut short left to finish.
@@ -873,9 +893,9 @@ def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
         if changed:
             log.info("recorded a change to the documents")
     except TROUBLE as e:
-        log.error("could not record the documents: %s", redacted(str(e))[:300])
+        log.error("could not record the documents: %s", redacted(str(e))[:500])
         return Outcome(seeded=seeded, trouble=f"could not record the documents: "
-                                              f"{redacted(str(e))[:200]}", failed_at="record")
+                                              f"{redacted(str(e))[:500]}", failed_at="record")
     trouble: str | None = None
     failed_at: str | None = None
     if left_out:
@@ -893,8 +913,8 @@ def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
     try:
         overruled = _pull(directory, url, branch)
     except TROUBLE as e:
-        log.error("could not take in changes from the remote: %s", redacted(str(e))[:300])
-        trouble = f"could not take in changes from the remote: {redacted(str(e))[:200]}"
+        log.error("could not take in changes from the remote: %s", redacted(str(e))[:500])
+        trouble = f"could not take in changes from the remote: {redacted(str(e))[:500]}"
         failed_at = "pull"
     took_in = _changed_between(directory, before, "HEAD") if before else []
     had = _head(directory, f"{REMOTE}/{branch}")

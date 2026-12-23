@@ -127,6 +127,30 @@ Overseer already running some other way? Add only the sync to its stack:
       SYNC_EVERY_MINUTES: "15"
 ```
 
+## Is it working
+
+The container has a health check, shown as `healthy` or `unhealthy` by `docker ps`,
+`docker compose ps` and Unraid's Docker tab. It is unhealthy when:
+
+- three passes in a row failed: the token expired, the repository cannot be reached, or a file
+  cannot be read. The documents are still recorded in the folder's own history wherever they can
+  be, but some or all of them are not reaching the repository. One good pass makes it healthy
+  again;
+- no pass has ended for three intervals, and for an hour at least: the sync is stuck.
+
+To see why, and when a pass last went well:
+
+```bash
+docker exec overseer-git-sync python -m overseer_git_sync health
+```
+
+The log has the same, pass by pass. Nothing is sent to anyone and the container is not restarted:
+the state is there for you, or a monitor of yours, to look at. With no `GITHUB_REPO`, only
+recording can fail.
+
+When the log says that the remote refuses `GITHUB_TOKEN`, make a new token (above), put it in the
+container's settings and apply them. The next pass pushes everything recorded meanwhile.
+
 ## By hand
 
 `docker exec overseer-git-sync python -m overseer_git_sync once` makes one pass now and exits with

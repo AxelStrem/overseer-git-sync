@@ -1,5 +1,7 @@
 """Run the sync: `python -m overseer_git_sync` loops for as long as the container runs, and
 `python -m overseer_git_sync once` makes one pass and says how it went, for a person at a shell.
+`python -m overseer_git_sync health` says whether the loop is doing its work, for the container's
+health check.
 
 Everything it needs comes from the environment - see README.md."""
 
@@ -13,6 +15,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import health
 from .sync import TOKEN_VARIABLE, SyncError, redacted, remote_url, sync
 
 log = logging.getLogger("overseer_git_sync")
@@ -53,6 +56,13 @@ def settings(environ: dict[str, str] | os._Environ = os.environ) -> Settings:
 
 
 def main(argv: list[str]) -> int:
+    if argv[1:2] == ["health"]:
+        healthy, why = health.judge()
+        # One line, though git's words in it may be several, and escaped where it must be: a
+        # file's name in it may not be UTF-8.
+        print(" ".join(why.split()).encode("ascii", "backslashreplace").decode("ascii"))
+        return 0 if healthy else 1
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
     try:
@@ -64,6 +74,8 @@ def main(argv: list[str]) -> int:
         log.warning("GITHUB_REPO is empty: the documents are kept in a local history only")
 
     if argv[1:2] == ["once"]:
+        # Not taken down for the health check: it may run as another user than the loop, which
+        # could then not write over its record.
         outcome = sync(chosen.documents, chosen.url, chosen.branch)
         return 1 if outcome.trouble else 0
 
@@ -73,9 +85,11 @@ def main(argv: list[str]) -> int:
             signal.signal(getattr(signal, name), lambda *_: stopping.set())
     log.info("syncing %s with %s every %g minutes", chosen.documents,
              redacted(chosen.url or "no remote"), chosen.minutes)
+    record = health.start(chosen.minutes)
     while not stopping.is_set():
         # A pass is never cut short by a stop: it ends, and the loop with it.
-        sync(chosen.documents, chosen.url, chosen.branch)
+        outcome = sync(chosen.documents, chosen.url, chosen.branch)
+        health.passed(record, outcome.trouble)
         stopping.wait(chosen.minutes * 60)
     log.info("stopped")
     return 0
