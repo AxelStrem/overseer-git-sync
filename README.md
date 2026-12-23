@@ -154,7 +154,16 @@ container's settings and apply them. The next pass pushes everything recorded me
 ## By hand
 
 `docker exec overseer-git-sync python -m overseer_git_sync once` makes one pass now and exits with
-1 if anything went wrong. A pass started while another runs waits for it.
+1 if anything went wrong. It runs as `PUID` and `PGID`, like the sync itself. A pass started while
+another runs waits for it.
+
+In older versions this command ran as root and left files of root's in the folder, which the sync
+and Overseer may then be unable to write: the log says "insufficient permission for adding an
+object". This gives them back, and touches no others; put your own `PUID:PGID` in it:
+
+```bash
+docker exec overseer-git-sync find /data -user root -exec chown -h 99:100 {} +
+```
 
 A pass that was killed is made good by the next one. A lock that a killed git left in `.git` is
 removed once it is ten minutes old, so until then passes may fail, saying that it is there.

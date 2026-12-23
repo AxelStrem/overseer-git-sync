@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from overseer_git_sync import sync as s
-from overseer_git_sync.__main__ import DEFAULT_MINUTES, settings
+from overseer_git_sync.__main__ import DEFAULT_MINUTES, main, settings
 from overseer_git_sync.sync import SyncError, credential_arguments, redacted, remote_url, sync
 
 TRACKER = "tab t {\n    list Items (entry=<Item>) {\n        - { - title = \"a\" }\n    }\n}\n"
@@ -636,3 +636,44 @@ def test_a_repository_without_a_token_is_refused(documents: Path):
 def test_an_interval_that_is_not_a_positive_number_is_refused(documents: Path, minutes: str):
     with pytest.raises(SyncError, match="SYNC_EVERY_MINUTES"):
         settings({"SYNC_DOCUMENTS": str(documents), "SYNC_EVERY_MINUTES": minutes})
+
+
+# -- a pass made by hand -----------------------------------------------------------------------
+
+class HandedOver(Exception):
+    """In place of the process being replaced, which never comes back."""
+
+
+@pytest.fixture
+def by_hand(documents: Path, monkeypatch):
+    """Runs `once` as a user, with `RUN_AS` as the image sets it or another way."""
+    def hand_over(file: str, arguments: list[str]):
+        raise HandedOver(file, arguments)
+
+    def run(user: int, run_as: str | None) -> int:
+        monkeypatch.setattr(os, "geteuid", lambda: user, raising=False)
+        monkeypatch.setattr(os, "execvp", hand_over)
+        if run_as is None:
+            monkeypatch.delenv("RUN_AS", raising=False)
+        else:
+            monkeypatch.setenv("RUN_AS", run_as)
+        return main(["", "once"])
+
+    monkeypatch.setenv("SYNC_DOCUMENTS", str(documents))
+    monkeypatch.delenv("GITHUB_REPO", raising=False)
+    return run
+
+
+def test_a_pass_made_by_hand_as_root_in_the_image_is_handed_to_the_entrypoint(by_hand,
+                                                                              documents: Path):
+    with pytest.raises(HandedOver) as handed:
+        by_hand(0, "gitsync")
+    assert handed.value.args == ("entrypoint.sh", ["entrypoint.sh", "once"])
+    assert not (documents / ".git").exists()
+
+
+@pytest.mark.parametrize("user, run_as", [(99, "gitsync"), (0, ""), (0, None)])
+def test_a_pass_made_by_hand_is_made_at_once_where_there_is_no_user_to_change_to(
+        by_hand, documents: Path, user: int, run_as: str | None):
+    assert by_hand(user, run_as) == 0
+    assert (documents / ".git").exists()

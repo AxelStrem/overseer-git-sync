@@ -152,6 +152,14 @@ jobs:
           wait_for 'grep -q laptop "$stack/documents/ap31/laptop.os"' \
             || fail "what was pushed to the repository did not reach the folder"
           [ "$(stat -c %u "$stack/documents/ap31/laptop.os")" = "99" ] || fail "the pulled document does not belong to 99"
+          # A pass by hand, as README.md gives it: `docker exec` starts as root, and nothing of
+          # root's may be left in the folder.
+          echo 'int more = 43' | sudo tee -a "$stack/documents/ap31/tracker.os" >/dev/null
+          docker exec overseer-git-sync python -m overseer_git_sync once > "$RUNNER_TEMP/hand.log" 2>&1 \
+            || fail "the pass by hand failed: $(tail -n 15 "$RUNNER_TEMP/hand.log" | paste -sd '|' -)"
+          in_remote show main:ap31/tracker.os | grep -q 43 || fail "the pass by hand pushed nothing"
+          roots="$(sudo find "$stack/documents" -user root | head -n 5 | paste -sd ' ' -)"
+          [ -z "$roots" ] || fail "the pass by hand left files of root's: $roots"
           answers || fail "Overseer stopped answering"
 
           compose down

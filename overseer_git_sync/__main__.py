@@ -63,6 +63,13 @@ def main(argv: list[str]) -> int:
         print(" ".join(why.split()).encode("ascii", "backslashreplace").decode("ascii"))
         return 0 if healthy else 1
 
+    if argv[1:2] == ["once"] and os.environ.get("RUN_AS") and \
+            hasattr(os, "geteuid") and os.geteuid() == 0:
+        # `docker exec` starts as root and goes past the entrypoint, which is what changes to the
+        # documents' user. A pass made as root would leave files the loop and Overseer cannot
+        # write. `RUN_AS` is set in the image; emptied, it asks for root.
+        os.execvp("entrypoint.sh", ["entrypoint.sh", "once"])
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
     try:
@@ -74,8 +81,8 @@ def main(argv: list[str]) -> int:
         log.warning("GITHUB_REPO is empty: the documents are kept in a local history only")
 
     if argv[1:2] == ["once"]:
-        # Not taken down for the health check: it may run as another user than the loop, which
-        # could then not write over its record.
+        # Not taken down for the health check: the loop counts its passes in memory, and would
+        # write over what was put in its record here.
         outcome = sync(chosen.documents, chosen.url, chosen.branch)
         return 1 if outcome.trouble else 0
 
