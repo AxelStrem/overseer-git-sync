@@ -11,7 +11,9 @@ The rules every pass keeps:
   them; a merge either settles into documents the server can read or is undone.
 - The token never touches the disk. Git asks for it through a credential helper that reads it
   from the environment, and every message git writes is redacted before it is logged.
-- The history is packed as it grows, so it never fills the disk the documents live on.
+- The history is packed as it grows, so it never fills the disk the documents live on, and with
+  little memory, since the server runs beside it.
+- A pass stopped at any point - killed, the disk full - leaves nothing the next cannot go on from.
 - A history the sync starts is SHA-1, the one format every host takes. A history in another
   format than the remote says it takes never reached it and never can, so it is deleted and a
   new one started from the documents as they stand; the documents are untouched. Where the
@@ -24,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -33,6 +36,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # Windows, where the tests may run though the image does not.
+    fcntl = None
 
 log = logging.getLogger("overseer_git_sync")
 
@@ -50,9 +58,10 @@ JOURNAL = "overseer-writes.jsonl"
 #: kept. A pattern without a slash matches at any depth.
 ATTRIBUTES = f"{JOURNAL} merge=union\n"
 
-#: What never belongs in the history: files Overseer is halfway through writing, and its disk
-#: cache, should a host put it inside the folder. Its undo store hides itself.
-IGNORED = "*.tmp\n*.part\n*.lock\noverseer-cache/\n"
+#: What never belongs in the history: files Overseer is halfway through writing - a document goes
+#: through `<name>.<n>-<n>.writing`, an icon through `.<name>.keeping` - and its disk cache, should
+#: a host put it inside the folder. Its undo store hides itself.
+IGNORED = "*.tmp\n*.part\n*.lock\n*.writing\n.*.keeping\noverseer-cache/\n"
 
 #: The largest file GitHub takes. One past it anywhere in the history refuses the whole push, even
 #: when a later commit has put the file right.
@@ -70,12 +79,26 @@ LOOSE_MOST_BYTES = 64 * 1024 * 1024
 #: How many packs the small ones may become before a pass folds them all into one.
 PACKS_MOST = 20
 
+#: What every git command runs with. Packing takes memory for each thread and each document in its
+#: window, and by default it is a thread a core and no limit: hundreds of MB, beside the server.
+#: One thread and a small window pack documents as tightly. `gc.auto` is off because
+#: `pack_history` does that work, and git's own would go on in the background after the pass.
+SPARING = ("-c", "pack.threads=1", "-c", "pack.windowMemory=32m",
+           "-c", "pack.deltaCacheSize=16m", "-c", "gc.auto=0")
+
 #: How long a pass waits for another to finish, and when a lock left behind is taken as dead.
 WAIT_FOR_ANOTHER_PASS = 120.0
 LOCK_ABANDONED_AFTER = 600.0
 
-#: The file a pass holds the history by, in `.git` once there is one.
+#: How long git has to clean up after itself once it is told to stop.
+STOPPING_TIMEOUT = 5.0
+
+#: The file a pass holds the folder by where the system cannot lock the folder itself.
 LOCK_NAME = "overseer-git-sync.lock"
+
+#: In `.git` while a history is being deleted and started over; its text is the format to start
+#: it in. A pass that finds it finishes the job.
+STARTING_OVER = "overseer-git-sync.starting-over"
 
 #: Long enough that no line of a document starts with one, so a marker is never taken for text.
 MARKER_SIZE = 32
@@ -87,6 +110,10 @@ class SyncError(Exception):
 
 class Busy(Exception):
     """Another pass is holding the history."""
+
+
+#: What a step of a pass can fail with: git, the disk, or a name that cannot be decoded.
+TROUBLE = (SyncError, OSError, ValueError)
 
 
 # -- the remote and its credentials ------------------------------------------------------------
@@ -118,6 +145,8 @@ def remote_url(address: str) -> str:
     address = address.strip()
     if not address:
         raise SyncError("GITHUB_REPO is empty: give the repository as owner/repo")
+    if re.match(r"^(?:www\.)?github\.com/", address, re.IGNORECASE):
+        address = f"https://{address}"
     if _OWNER_REPO.match(address) and not Path(address).is_absolute():
         address = f"https://github.com/{address}"
     ssh = re.match(r"^git@github\.com:(.+)$", address)
@@ -149,23 +178,80 @@ def credential_arguments() -> list[str]:
 
 # -- git ---------------------------------------------------------------------------------------
 
+def _run(command: list[str], directory: Path, timeout: float, input: bytes | None = None,
+         env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Run git to its end, or stop it and everything it started. Only stopping git itself would
+    leave the packing it started going on, beside the next pass."""
+    started = time.time()
+    with subprocess.Popen(command, cwd=directory, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True,
+                          stdin=subprocess.DEVNULL if input is None else subprocess.PIPE) as git:
+        try:
+            out, err = git.communicate(input, timeout)
+        except BaseException:
+            _stop(git)
+            _remove_leftovers(directory, "objects/pack/tmp_*", since=started)
+            raise
+    return subprocess.CompletedProcess(command, git.returncode, out, err)
+
+
+def _stop(process: subprocess.Popen) -> None:
+    """End a process and all it started: asked first, so git removes its locks, then made to."""
+    if not hasattr(os, "killpg"):
+        process.kill()
+        return
+    group = process.pid  # It was started as the leader of a group of its own.
+    deadline = time.monotonic() + STOPPING_TIMEOUT
+    try:
+        os.killpg(group, signal.SIGTERM)
+        while time.monotonic() < deadline:
+            process.poll()
+            try:
+                # In a container this is process 1, which orphans are handed to when they end.
+                os.waitpid(-group, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            os.killpg(group, 0)
+            time.sleep(0.05)
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass  # Nothing is left of it.
+
+
+def _remove_leftovers(directory: Path, pattern: str, since: float | None = None,
+                      before: float | None = None) -> list[str]:
+    """Remove files in `.git` that a git which was stopped left behind, by when they were last
+    written. Answers with their names."""
+    history = Path(directory) / ".git"
+    removed = []
+    for file in history.glob(pattern) if history.is_dir() else ():
+        try:
+            written = file.stat().st_mtime
+            if (since is None or written >= since - 1) and (before is None or written < before):
+                file.unlink()
+                removed.append(file.relative_to(history).as_posix())
+        except OSError:
+            continue
+    return removed
+
+
 def _git(directory: Path, *args: str, check: bool = True, input: str | None = None,
          timeout: float = 120, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     # `safe.directory` because the folder is a mounted volume, which often belongs to another user
     # than the one this runs as, and git then refuses the repository in words that lead nowhere.
     try:
-        result = subprocess.run(
+        result = _run(
             ["git", "-c", f"safe.directory={Path(directory).resolve()}",
-             "-c", "core.quotepath=false", *credential_arguments(), *args],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            input=input,
-            timeout=timeout,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
+             "-c", "core.quotepath=false", *SPARING, *credential_arguments(), *args],
+            directory, timeout,
+            None if input is None else input.encode("utf-8", "surrogateescape"),
+            {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
         )
     except subprocess.TimeoutExpired:
         raise SyncError(f"git {args[0]} took longer than {timeout:.0f} s") from None
+    # A file's name is whatever bytes it was given, so not every one of them is UTF-8.
+    result.stdout = result.stdout.decode("utf-8", "surrogateescape")
+    result.stderr = result.stderr.decode("utf-8", "surrogateescape")
     if check and result.returncode != 0:
         raise SyncError(f"git {args[0]} failed: {redacted(result.stderr).strip()[:300]}")
     return result
@@ -173,11 +259,17 @@ def _git(directory: Path, *args: str, check: bool = True, input: str | None = No
 
 def _blob(directory: Path, spec: str) -> bytes | None:
     """A file as git holds it - `:2:path` is the server's side of a conflict - or None."""
-    result = subprocess.run(
-        ["git", "-c", f"safe.directory={Path(directory).resolve()}", "show", spec],
-        cwd=directory, capture_output=True, timeout=120,
-    )
+    try:
+        result = _run(["git", "-c", f"safe.directory={Path(directory).resolve()}", "show", spec],
+                      directory, 120)
+    except subprocess.TimeoutExpired:
+        raise SyncError("git show took longer than 120 s") from None
     return result.stdout if result.returncode == 0 else None
+
+
+def _paths(listed: str) -> list[str]:
+    """The paths git lists with `-z`: without it, git quotes a name that holds a `"`."""
+    return [p for p in listed.split("\0") if p]
 
 
 def _head(directory: Path, name: str = "HEAD") -> str | None:
@@ -213,10 +305,10 @@ def _remote_object_format(directory: Path, url: str) -> str | None:
 def _changed_between(directory: Path, before: str | None, after: str) -> list[str]:
     """The files that differ between two commits; everything there is, when there was nothing."""
     if before is None:
-        out = _git(directory, "ls-tree", "-r", "--name-only", after, check=False).stdout
+        out = _git(directory, "ls-tree", "-r", "-z", "--name-only", after, check=False).stdout
     else:
-        out = _git(directory, "diff", "--name-only", before, after, check=False).stdout
-    return [p for p in out.split("\n") if p.strip()]
+        out = _git(directory, "diff", "-z", "--name-only", before, after, check=False).stdout
+    return _paths(out)
 
 
 # -- the folder's own history --------------------------------------------------------------------
@@ -226,33 +318,52 @@ def ensure_repository(directory: Path, branch: str = "main", name: str = "Overse
     """Make the folder a git repository if it is not one. Returns whether it was made now.
 
     Starting one changes no file in it but two of its own, `.gitattributes` and `.gitignore`,
-    each only added to."""
+    each only added to. A start that was cut short is finished here, so everything a history
+    needs is looked at on every pass, not only on the first."""
     directory = Path(directory)
-    if (directory / ".git").exists():
-        _write_once(directory / ".gitattributes", ATTRIBUTES, "merge=union")
-        return False
-    # Never a second history inside another: the documents would go into the inner one, and the
-    # outer one would go on tracking a folder it can no longer see into.
-    for parent in directory.resolve().parents:
-        if (parent / ".git").exists():
-            raise SyncError(f"{directory} is inside the repository at {parent}; mount the "
-                            f"documents folder itself, or that one")
-    _start_history(directory, branch, name, email)
-    return True
+    history = directory / ".git"
+    # A `.git` without a HEAD is one git was stopped while making. One that is a file points to a
+    # history kept elsewhere.
+    started = not (history / "HEAD").exists() and not history.is_file()
+    if (history / STARTING_OVER).exists():
+        _start_over(directory, branch)
+        started = True
+    elif started:
+        # Never a second history inside another: the documents would go into the inner one, and
+        # the outer one would go on tracking a folder it can no longer see into.
+        for parent in directory.resolve().parents:
+            if (parent / ".git").exists():
+                raise SyncError(f"{directory} is inside the repository at {parent}; mount the "
+                                f"documents folder itself, or that one")
+        _start_history(directory, branch)
+    for key, value in (("user.name", name), ("user.email", email)):
+        if not _git(directory, "config", key, check=False).stdout.strip():
+            _git(directory, "config", key, value)
+    _add_missing_lines(directory / ".gitattributes", ATTRIBUTES)
+    _add_missing_lines(directory / ".gitignore", IGNORED)
+    return started
 
 
-def _start_history(directory: Path, branch: str, name: str, email: str,
-                   object_format: str = "sha1") -> None:
+def _start_history(directory: Path, branch: str, object_format: str = "sha1") -> None:
     # SHA-1 unless the remote says otherwise: GitHub and most hosts take nothing else, and a
     # history in another format can never be pushed to them, so neither the host's git settings
     # nor a later git's default may choose it.
-    _git(directory, "init", "--quiet", f"--object-format={object_format}")
-    _git(directory, "config", "user.name", name)
-    _git(directory, "config", "user.email", email)
-    _git(directory, "checkout", "-q", "-B", branch)
-    _write_once(directory / ".gitattributes", ATTRIBUTES, "merge=union")
-    _write_once(directory / ".gitignore", IGNORED, "overseer-cache/")
+    _git(directory, "init", "--quiet", f"--object-format={object_format}",
+         f"--initial-branch={branch}")
     log.info("started keeping a history of %s", directory)
+
+
+def _start_over(directory: Path, branch: str) -> None:
+    """Delete the history and start one in the format `STARTING_OVER` names. That file goes last,
+    so a pass stopped anywhere in here is taken up again by the next."""
+    marker = directory / ".git" / STARTING_OVER
+    object_format = marker.read_text(encoding="utf-8").strip() or "sha1"
+    # Everything but a pass's own lock, so no other pass starts while the history is rebuilt.
+    for entry in (directory / ".git").iterdir():
+        if entry.name not in (LOCK_NAME, STARTING_OVER):
+            _delete(entry)
+    _start_history(directory, branch, object_format)
+    marker.unlink()
 
 
 def match_remote_format(directory: Path, url: str, branch: str = "main") -> bool:
@@ -273,15 +384,16 @@ def match_remote_format(directory: Path, url: str, branch: str = "main") -> bool
     log.warning("the folder's history is %s and the remote takes only %s, so it could never be "
                 "pushed; deleting it and starting a %s history from the documents as they stand",
                 ours, theirs, theirs)
-    name = _git(directory, "config", "user.name", check=False).stdout.strip() or "Overseer sync"
-    email = (_git(directory, "config", "user.email", check=False).stdout.strip()
-             or "overseer-git-sync@localhost")
-    # Everything but this pass's own lock, so no other pass starts while the history is rebuilt.
-    for entry in (directory / ".git").iterdir():
-        if entry.name == LOCK_NAME:
-            continue
-        _delete(entry)
-    _start_history(directory, branch, name, email, theirs)
+    name = _git(directory, "config", "user.name", check=False).stdout.strip()
+    email = _git(directory, "config", "user.email", check=False).stdout.strip()
+    # Under another name first: a marker cut short would not say which format to start in.
+    fresh = directory / ".git" / f"{STARTING_OVER}.tmp"
+    fresh.write_text(theirs, encoding="utf-8")
+    fresh.replace(directory / ".git" / STARTING_OVER)
+    _start_over(directory, branch)
+    for key, value in (("user.name", name), ("user.email", email)):
+        if value:
+            _git(directory, "config", key, value)
     return True
 
 
@@ -299,29 +411,53 @@ def _delete(path: Path) -> None:
         path.unlink()
 
 
-def _write_once(file: Path, text: str, said_by: str) -> None:
-    """Add `text` to a file unless `said_by` shows it is there. Bytes, so the line endings are
-    the ones written here."""
+def _add_missing_lines(file: Path, text: str) -> None:
+    """Add to a file those lines of `text` it does not hold yet. Only ever appended to, and in
+    bytes, so what is there stays as it is and the line endings are the ones written here."""
     try:
         existing = file.read_bytes() if file.exists() else b""
-        if said_by.encode("utf-8") in existing:
+        held = {line.strip() for line in existing.splitlines()}
+        missing = [line for line in text.encode("utf-8").splitlines() if line not in held]
+        if not missing:
             return
-        if existing and not existing.endswith(b"\n"):
-            existing += b"\n"
-        file.write_bytes(existing + text.encode("utf-8"))
+        with open(file, "ab") as out:
+            out.write((b"\n" if existing and not existing.endswith(b"\n") else b"")
+                      + b"".join(line + b"\n" for line in missing))
     except OSError as e:
         log.warning("could not write %s: %s", file.name, e)
 
 
-def commit(directory: Path, message: str | None = None, branch: str = "main") -> bool:
-    """Record the folder as it is. Returns whether there was anything to record."""
+def commit(directory: Path, message: str | None = None,
+           branch: str = "main") -> tuple[bool, list[str]]:
+    """Record the folder as it is. Returns whether there was anything to record, and what git
+    said of the files it could not read: one of those must not keep the rest from the history."""
     ensure_repository(directory, branch)
-    _git(directory, "add", "--all")
+    added = _git(directory, "add", "--all", "--ignore-errors", check=False)
+    if added.returncode not in (0, 1):
+        raise SyncError(f"git add failed: {redacted(added.stderr).strip()[:300]}")
+    left_out = [redacted(line).removeprefix("error: ") for line in added.stderr.splitlines()
+                if line.startswith("error: ") or line.endswith("Permission denied")]
+    if added.returncode and not left_out:
+        raise SyncError(f"git add failed: {redacted(added.stderr).strip()[:300]}")
     if not _git(directory, "diff", "--cached", "--quiet", check=False).returncode:
-        return False
+        return False, left_out
+    for entry in _paths(_git(directory, "ls-files", "--stage", "-z").stdout):
+        if entry.startswith("160000 "):
+            log.warning("%s has a git history of its own, so its files are not in this one: move "
+                        "its .git away to have them kept", entry.split("\t", 1)[1])
     when = datetime.now().strftime("%Y-%m-%d %H:%M")
     _git(directory, "commit", "--quiet", "--no-verify", "-m", message or f"documents at {when}")
-    return True
+    return True, left_out
+
+
+def _clear_what_was_abandoned(directory: Path) -> None:
+    """Remove the locks and half-made packs of a git that was killed. Git never removes them
+    itself, and one lock on the index stops every pass after it."""
+    before = time.time() - LOCK_ABANDONED_AFTER
+    for pattern in ("*.lock", "refs/**/*.lock", "objects/*.lock", "objects/info/**/*.lock",
+                    "objects/pack/*.lock", "objects/pack/tmp_*"):
+        for name in _remove_leftovers(directory, pattern, before=before):
+            log.warning("removed .git/%s, left by a git that was stopped", name)
 
 
 def pack_history(directory: Path) -> None:
@@ -355,20 +491,23 @@ def _fetch(directory: Path, url: str, branch: str) -> str | None:
     """The remote's branch, fetched, or None when it has none yet. A remote that cannot be
     reached is an error: taken for an empty one, a pass would push over what it holds."""
     _remember_remote(directory, url)
-    listed = _git(directory, "ls-remote", "--heads", REMOTE, branch).stdout.strip()
+    listed = _git(directory, "ls-remote", "--heads", REMOTE, f"refs/heads/{branch}").stdout.strip()
     if not listed:
         return None
-    _git(directory, "fetch", "--quiet", REMOTE, branch)
+    _git(directory, "fetch", "--quiet", REMOTE,
+         f"+refs/heads/{branch}:refs/remotes/{REMOTE}/{branch}")
     return _head(directory, f"{REMOTE}/{branch}")
 
 
 def seed_from_remote(directory: Path, url: str, branch: str = "main") -> bool:
-    """Fill a folder with no documents from the remote. Returns whether anything was taken.
+    """Fill an empty folder from the remote. Returns whether anything was taken.
 
-    Only where there is no history and no document: anywhere else this could lose what was
-    written since the last push."""
+    Only where there is no history and no file at all - a journal or an image is as much the
+    server's as a document: anywhere else this could overwrite one, so there the folder is
+    recorded first and the two are merged."""
     directory = Path(directory)
-    if (directory / ".git").exists() or any(directory.rglob("*.os")):
+    if (directory / ".git").exists() or any(
+            not p.is_dir() for p in directory.rglob("*") if p.name != LOCK_NAME):
         return False
     ensure_repository(directory, branch)
     if _fetch(directory, url, branch) is None:
@@ -389,39 +528,47 @@ class Overruled:
     places: int | None
 
 
-def _pull(directory: Path, url: str, branch: str) -> tuple[bool, list[Overruled]]:
-    """Take in what was changed on the remote. Returns whether anything arrived, and the
-    documents where something of the remote's was not taken.
+def _pull(directory: Path, url: str, branch: str) -> list[Overruled]:
+    """Take in what was changed on the remote. Returns the documents where something of the
+    remote's was not taken.
 
     The folder is never left in a state the server cannot read: a conflict is settled - see
     `_settle_conflicts` - or the merge is undone."""
     remote_head = _fetch(directory, url, branch)
     if not remote_head:
-        return False, []
+        return []
     if not _git(directory, "merge-base", "--is-ancestor", remote_head, "HEAD",
                 check=False).returncode:
-        return False, []
+        return []
+    try:
+        return _merge(directory, branch)
+    except TROUBLE:
+        # A disk that filled halfway, say. Left as it is, the next pass would record the
+        # conflict's markers as the document. With no merge begun, this does nothing.
+        _git(directory, "merge", "--abort", check=False)
+        raise
+
+
+def _merge(directory: Path, branch: str) -> list[Overruled]:
     # Unrelated histories on a first start beside a remote that already holds documents.
     merged = _git(directory, "merge", "--no-edit", "--no-verify", "--allow-unrelated-histories",
                   f"{REMOTE}/{branch}", check=False)
-    overruled: list[Overruled] = []
-    if merged.returncode:
-        settled, left, overruled = _settle_conflicts(directory)
-        # A merge can fail with nothing conflicted - an incoming file that would overwrite an
-        # untracked one - and settling nothing must not read as settling everything.
-        if left or not settled:
-            _git(directory, "merge", "--abort", check=False)
-            raise SyncError("changes on the remote conflict with the server's documents, so "
-                            "they were left alone. Pull the history, resolve it, and push: "
-                            + redacted(merged.stdout + merged.stderr).strip()[:200])
-        _git(directory, "commit", "--no-edit", "--no-verify", "--quiet", check=False)
-        log.info("merged the remote's changes, settling %s", ", ".join(settled))
-        for o in overruled:
-            log.warning("kept the server's %s of %s over the remote's",
-                        "copy" if o.places is None else f"lines in {o.places} places", o.path)
-    else:
+    if not merged.returncode:
         log.info("took in changes from the remote")
-    return True, overruled
+        return []
+    settled, left, overruled = _settle_conflicts(directory)
+    # A merge can fail with nothing conflicted - an incoming file that would overwrite an
+    # untracked one - and settling nothing must not read as settling everything.
+    if left or not settled:
+        raise SyncError("changes on the remote conflict with the server's documents, so "
+                        "they were left alone. Pull the history, resolve it, and push: "
+                        + redacted(merged.stdout + merged.stderr).strip()[:200])
+    _git(directory, "commit", "--no-edit", "--no-verify", "--quiet")
+    log.info("merged the remote's changes, settling %s", ", ".join(settled))
+    for o in overruled:
+        log.warning("kept the server's %s of %s over the remote's",
+                    "copy" if o.places is None else f"lines in {o.places} places", o.path)
+    return overruled
 
 
 def _settle_conflicts(directory: Path) -> tuple[list[str], list[str], list[Overruled]]:
@@ -435,8 +582,7 @@ def _settle_conflicts(directory: Path) -> tuple[list[str], list[str], list[Overr
     A file deleted on one side and changed on the other is left unresolved, for the merge to be
     undone over: that one needs a person."""
     def unresolved() -> list[str]:
-        out = _git(directory, "diff", "--name-only", "--diff-filter=U", check=False)
-        return [p for p in out.stdout.split("\n") if p.strip()]
+        return _paths(_git(directory, "diff", "-z", "--name-only", "--diff-filter=U").stdout)
 
     settled: list[str] = []
     overruled: list[Overruled] = []
@@ -474,11 +620,12 @@ def _merge_by_hunks(directory: Path, path: str) -> tuple[bytes, int] | None:
         for name, content in zip(("server", "base", "remote"), sides):
             (Path(scratch) / name).write_bytes(content)
             files.append(str(Path(scratch) / name))
-        result = subprocess.run(
-            ["git", "merge-file", "-p", "--diff3", f"--marker-size={MARKER_SIZE}",
-             "-L", "server", "-L", "base", "-L", "remote", *files],
-            capture_output=True, timeout=120,
-        )
+        try:
+            result = _run(
+                ["git", "merge-file", "-p", "--diff3", f"--marker-size={MARKER_SIZE}",
+                 "-L", "server", "-L", "base", "-L", "remote", *files], directory, 120)
+        except subprocess.TimeoutExpired:
+            raise SyncError(f"merging {path} took longer than 120 s") from None
     # The exit code is the number of conflicts; a negative one, or one past 127, is a failure.
     if result.returncode < 0 or result.returncode > 127:
         return None
@@ -600,8 +747,9 @@ def _forget_what_was_folded(directory: Path) -> None:
 
 @dataclass
 class Outcome:
-    """What one pass came to. `failed_at` says which step went wrong: `record`, `remote`, `pull`,
-    `push`, or `busy` when another pass held the history."""
+    """What one pass came to. `failed_at` says which step went wrong: `record`, `pull`, `push`, or
+    `busy` when another pass held the history. `left_out` is what git said of files it could not
+    record; the pass goes on without them, and that is `record` too."""
 
     changed: bool = False
     pushed: bool = False
@@ -612,14 +760,49 @@ class Outcome:
     sent: list[str] = field(default_factory=list)
     overruled: list[Overruled] = field(default_factory=list)
     folded: list[str] = field(default_factory=list)
+    left_out: list[str] = field(default_factory=list)
 
 
 @contextmanager
 def _one_pass_at_a_time(directory: Path, wait: float = WAIT_FOR_ANOTHER_PASS):
-    """Hold the history for one pass: the loop's, or one asked for by hand beside it. A file made
-    only if it is not there already, which every system makes atomic."""
-    lock = (directory / ".git" if (directory / ".git").is_dir() else directory) / LOCK_NAME
+    """Hold the folder for one pass: the loop's, or one asked for by hand beside it.
+
+    The system's own lock on the folder, which ends with the process however that ends, and
+    leaves no file behind. Where there is none to be had, a file."""
+    folder = None
     deadline = time.monotonic() + wait
+    if fcntl:
+        folder = os.open(directory, os.O_RDONLY)
+        try:
+            while True:
+                try:
+                    fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise Busy() from None
+                    time.sleep(min(0.5, wait))
+        except OSError:
+            os.close(folder)
+            folder = None  # A share that has no locks.
+        except BaseException:
+            os.close(folder)
+            raise
+    if folder is None:
+        with _lock_file(directory, deadline):
+            yield
+        return
+    try:
+        yield
+    finally:
+        os.close(folder)
+
+
+@contextmanager
+def _lock_file(directory: Path, deadline: float):
+    """Hold the folder by a file made only if it is not there already, which every system makes
+    atomic. One older than `LOCK_ABANDONED_AFTER` is taken as left by a pass that was killed."""
+    lock = (directory / ".git" if (directory / ".git").is_dir() else directory) / LOCK_NAME
     while True:
         try:
             handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -633,16 +816,24 @@ def _one_pass_at_a_time(directory: Path, wait: float = WAIT_FOR_ANOTHER_PASS):
                 lock.unlink(missing_ok=True)
                 continue
             if time.monotonic() >= deadline:
-                raise Busy()
+                raise Busy() from None
             time.sleep(0.5)
             continue
-        os.write(handle, str(os.getpid()).encode())
-        os.close(handle)
         break
+    ours = f"{os.getpid()} {time.time_ns()}".encode()
     try:
+        try:
+            os.write(handle, ours)
+        finally:
+            os.close(handle)
         yield
     finally:
-        lock.unlink(missing_ok=True)
+        # Another pass may have taken it over from a pass this slow; then it is that one's.
+        try:
+            if lock.read_bytes() in (ours, b""):
+                lock.unlink()
+        except OSError:
+            pass
 
 
 def sync(directory: Path, url: str | None, branch: str = "main",
@@ -656,61 +847,75 @@ def sync(directory: Path, url: str | None, branch: str = "main",
     except Busy:
         log.info("another pass is holding the history; this one is skipped")
         return Outcome(trouble="another pass was still running", failed_at="busy")
+    except TROUBLE as e:
+        log.error("could not work on the documents folder: %s", redacted(str(e))[:300])
+        return Outcome(trouble=f"could not work on the documents folder: "
+                               f"{redacted(str(e))[:200]}", failed_at="record")
 
 
 def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
     seeded = False
+    _clear_what_was_abandoned(directory)
     if url and not (directory / ".git").exists():
         try:
             seeded = seed_from_remote(directory, url, branch)
-        except SyncError as e:
+        except TROUBLE as e:
             # Not reached now, then merged in by a later pass: a fresh folder takes everything.
             log.error("could not take the documents from the remote: %s", redacted(str(e))[:300])
     try:
+        if (directory / ".git").exists():
+            ensure_repository(directory, branch)  # What a pass cut short left to finish.
         if url and not seeded:
             match_remote_format(directory, url, branch)
         if (directory / ".git").exists():
             pack_history(directory)
-        changed = commit(directory, branch=branch)
+        changed, left_out = commit(directory, branch=branch)
         if changed:
             log.info("recorded a change to the documents")
-    except (SyncError, OSError) as e:
+    except TROUBLE as e:
         log.error("could not record the documents: %s", redacted(str(e))[:300])
         return Outcome(seeded=seeded, trouble=f"could not record the documents: "
                                               f"{redacted(str(e))[:200]}", failed_at="record")
+    trouble: str | None = None
+    failed_at: str | None = None
+    if left_out:
+        trouble = f"some files could not be recorded: {'; '.join(left_out)[:300]}"
+        failed_at = "record"
+        log.error("%s", trouble)
     if not url:
-        return Outcome(changed=changed, seeded=seeded)
+        return Outcome(changed=changed, seeded=seeded, trouble=trouble, failed_at=failed_at,
+                       left_out=left_out)
 
     # The documents are in the history before anything from outside is merged into them, so the
     # worst a bad pull can do is fail.
-    trouble: str | None = None
-    failed_at: str | None = None
     overruled: list[Overruled] = []
     before = _head(directory)
     try:
-        _, overruled = _pull(directory, url, branch)
-    except SyncError as e:
+        overruled = _pull(directory, url, branch)
+    except TROUBLE as e:
         log.error("could not take in changes from the remote: %s", redacted(str(e))[:300])
         trouble = f"could not take in changes from the remote: {redacted(str(e))[:200]}"
         failed_at = "pull"
     took_in = _changed_between(directory, before, "HEAD") if before else []
     had = _head(directory, f"{REMOTE}/{branch}")
-    if not failed_at and _head(directory) is None:
-        return Outcome(seeded=seeded)  # Nothing in the folder and nothing on the remote yet.
+    if failed_at != "pull" and _head(directory) is None:
+        return Outcome(seeded=seeded, trouble=trouble, failed_at=failed_at,
+                       left_out=left_out)  # Nothing in the folder and nothing on the remote yet.
     folded: list[str] = []
+    target = f"HEAD:refs/heads/{branch}"
     try:
-        if failed_at:
+        if failed_at == "pull":
             raise SyncError(trouble or "")
         try:
-            _git(directory, "push", "--quiet", REMOTE, f"HEAD:{branch}", timeout=PRUNE_TIMEOUT)
+            _git(directory, "push", "--quiet", REMOTE, target, timeout=PRUNE_TIMEOUT)
         except SyncError:
             folded = _fold_what_cannot_be_sent(directory, had, branch)
             if not folded:
                 raise
-            _git(directory, "push", "--quiet", REMOTE, f"HEAD:{branch}", timeout=PRUNE_TIMEOUT)
+            _git(directory, "push", "--quiet", REMOTE, target, timeout=PRUNE_TIMEOUT)
             _forget_what_was_folded(directory)
-    except SyncError as e:
-        if not failed_at:
+    except TROUBLE as e:
+        if failed_at != "pull":
             fmt = _object_format(directory)
             if fmt != "sha1":
                 # Git's own words for this vary with the transport and never say what to do.
@@ -720,12 +925,13 @@ def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
                               f"it starts a SHA-1 history from the documents and pushes them. "
                               f"{e}")
             log.error("recorded the documents, but could not push them: %s", redacted(str(e))[:500])
+            failed_at = "push"
+            trouble = f"the history is not reaching the remote: {redacted(str(e))[:500]}"
         return Outcome(changed=changed, seeded=seeded, took_in=took_in, overruled=overruled,
-                       folded=folded, failed_at=failed_at or "push",
-                       trouble=trouble or f"the history is not reaching the remote: "
-                                          f"{redacted(str(e))[:500]}")
+                       folded=folded, failed_at=failed_at, trouble=trouble, left_out=left_out)
     sent = _changed_between(directory, had, "HEAD")
     if sent:
         log.info("pushed %d changed file%s", len(sent), "" if len(sent) == 1 else "s")
     return Outcome(changed=changed, pushed=True, seeded=seeded, took_in=took_in, sent=sent,
-                   overruled=overruled, folded=folded)
+                   overruled=overruled, folded=folded, trouble=trouble, failed_at=failed_at,
+                   left_out=left_out)

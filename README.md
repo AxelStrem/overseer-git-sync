@@ -25,7 +25,8 @@ document is committed and pushed. The repository should be empty, or hold only a
 - **Repository with files already, folder with documents too**: the two are merged. Neither side
   loses a file; a document both have is merged as below.
 - **Repository with documents, folder empty**: the documents are taken from the repository. This
-  is how a new server is filled from the history of an old one.
+  is how a new server is filled from the history of an old one. A folder that holds any file at
+  all, a journal or an image, is merged as above instead.
 
 ## Merging
 
@@ -45,8 +46,13 @@ the folder is left as it was and the log says so. Pull the history, resolve it, 
 ## What is kept
 
 Everything in the folder except what `.gitignore` leaves out: the files Overseer is halfway
-through writing (`*.tmp`, `*.part`), lock files, and `overseer-cache/`. Overseer's undo store
-hides itself. Add to `.gitignore` to leave out more.
+through writing (`*.tmp`, `*.part`, `*.writing`, `.*.keeping`), lock files, and
+`overseer-cache/`. Overseer's undo store hides itself. Add to `.gitignore` to leave out more; a
+line of the sync's own that is taken out is put back on the next pass.
+
+A file that cannot be read is left out, and the log names it on every pass until it can be; the
+rest is kept and pushed. A folder with a `.git` of its own is another history, whose files are not
+in this one: the log names it, and moving that `.git` away has them kept.
 
 GitHub refuses a file over 100 MB anywhere in the history. If one was committed and is smaller or
 gone by the next push, the commits not yet pushed are folded into one without it. If it is still
@@ -67,7 +73,7 @@ somewhere else, and start it again.
 | --- | --- | --- |
 | `GITHUB_REPO` | - | The repository: `owner/repo`, its page, or its clone address. Empty keeps a local history only. |
 | `GITHUB_TOKEN` | - | A token that may write to it (below). |
-| `SYNC_EVERY_MINUTES` | `15` | Minutes between syncs. |
+| `SYNC_EVERY_MINUTES` | `15` | Minutes between syncs, a year at most. |
 | `GIT_BRANCH` | `main` | The branch to sync with. |
 | `PUID`, `PGID` | the image's own user | The user and group to run as: the same as Overseer's. |
 | `TZ` | UTC | The time zone of the commit messages. |
@@ -125,6 +131,9 @@ Overseer already running some other way? Add only the sync to its stack:
 
 `docker exec overseer-git-sync python -m overseer_git_sync once` makes one pass now and exits with
 1 if anything went wrong. A pass started while another runs waits for it.
+
+A pass that was killed is made good by the next one. A lock that a killed git left in `.git` is
+removed once it is ten minutes old, so until then passes may fail, saying that it is there.
 
 ## Developing
 

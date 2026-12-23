@@ -115,6 +115,19 @@ def test_a_folder_with_documents_beside_a_remote_with_others_keeps_both(document
     assert {"README.md", "ap31/tracker.os"} <= files_on(remote)
 
 
+def test_a_folder_with_no_document_but_other_files_keeps_them(documents: Path, remote: Path,
+                                                              tmp_path: Path):
+    sync(documents, str(remote))
+    other = tmp_path / "other"
+    write(other / "overseer-writes.jsonl", '{"from":"other"}\n')
+    write(other / "ap31" / "images" / "shot.png", "another picture")
+    outcome = sync(other, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert (other / "ap31" / "tracker.os").read_text(encoding="utf-8") == TRACKER
+    assert '"from":"other"' in (other / "overseer-writes.jsonl").read_text(encoding="utf-8")
+    assert "another picture" in git(other, "log", "-p", "--all", "--text")
+
+
 def test_nothing_in_the_folder_and_nothing_on_the_remote_is_no_trouble(tmp_path: Path,
                                                                        remote: Path):
     empty = tmp_path / "empty"
@@ -283,12 +296,35 @@ def test_without_a_remote_the_history_is_kept_locally(documents: Path):
 
 
 def test_a_pass_waits_for_another_to_finish(documents: Path, remote: Path):
-    sync(documents, str(remote))
-    lock = documents / ".git" / "overseer-git-sync.lock"
-    lock.write_text("1")
-    assert sync(documents, str(remote), wait=0).failed_at == "busy"
-    lock.unlink()
+    with s._one_pass_at_a_time(documents, 0):
+        # The first start too, when there is no history yet to hold.
+        assert sync(documents, str(remote), wait=0).failed_at == "busy"
     assert sync(documents, str(remote), wait=0).trouble is None
+
+
+@pytest.fixture
+def no_system_locks(monkeypatch):
+    monkeypatch.setattr(s, "fcntl", None)
+
+
+def test_without_system_locks_a_pass_waits_for_another_too(documents: Path, no_system_locks):
+    sync(documents, None)
+    with s._one_pass_at_a_time(documents, 0):
+        assert sync(documents, None, wait=0).failed_at == "busy"
+    assert sync(documents, None, wait=0).trouble is None
+
+
+def test_a_pass_whose_lock_was_taken_over_leaves_the_others_lock(documents: Path,
+                                                                 no_system_locks):
+    sync(documents, None)
+    lock = documents / ".git" / s.LOCK_NAME
+    slow = s._one_pass_at_a_time(documents, 0)
+    slow.__enter__()
+    os.utime(lock, (1, 1))
+    with s._one_pass_at_a_time(documents, 0):
+        slow.__exit__(None, None, None)
+        assert lock.exists()
+    assert not lock.exists()
 
 
 def test_a_folder_inside_another_history_is_refused(tmp_path: Path):
@@ -298,6 +334,187 @@ def test_a_folder_inside_another_history_is_refused(tmp_path: Path):
     outcome = sync(inner, None)
     assert outcome.failed_at == "record"
     assert not (inner / ".git").exists()
+
+
+# -- a pass that was cut short -------------------------------------------------------------------
+
+def test_a_lock_git_left_when_it_was_killed_does_not_stop_the_sync(documents: Path, remote: Path):
+    sync(documents, str(remote))
+    locks = [documents / ".git" / name for name in ("index.lock", "refs/heads/main.lock")]
+    for lock in locks:
+        lock.write_text("")
+        os.utime(lock, (1, 1))
+    write(documents / "ap31" / "tracker.os", TRACKER.replace('"a"', '"b"'))
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert not any(lock.exists() for lock in locks)
+
+
+def test_a_lock_a_running_git_holds_is_left_to_it(documents: Path):
+    sync(documents, None)
+    lock = documents / ".git" / "index.lock"
+    lock.write_text("")
+    assert sync(documents, None).failed_at == "record"
+    assert lock.exists()
+
+
+@pytest.fixture
+def no_identity(monkeypatch, tmp_path: Path):
+    """A container's git: no settings of its own."""
+    monkeypatch.setenv("HOME", str(tmp_path / "nobody"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "nobody"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def test_a_history_without_a_name_to_record_under_is_given_one(documents: Path, remote: Path,
+                                                               no_identity):
+    git(documents, "init", "-q")
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+
+
+def test_a_history_git_was_stopped_while_making_is_finished(documents: Path, remote: Path):
+    (documents / ".git" / "objects").mkdir(parents=True)
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+
+
+def test_starting_a_history_over_is_finished_by_the_next_pass(documents: Path, remote: Path,
+                                                              monkeypatch):
+    sha256_history(documents)
+    real, deleted = s._delete, []
+
+    def killed_after_two(path: Path) -> None:
+        if len(deleted) == 2:
+            raise KeyboardInterrupt
+        deleted.append(path)
+        real(path)
+
+    monkeypatch.setattr(s, "_delete", killed_after_two)
+    with pytest.raises(KeyboardInterrupt):
+        sync(documents, str(remote))
+    monkeypatch.setattr(s, "_delete", real)
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert object_format(documents) == "sha1"
+    assert not (documents / ".git" / s.STARTING_OVER).exists()
+
+
+def test_a_merge_that_fails_halfway_is_undone_and_done_by_the_next_pass(
+        documents: Path, remote: Path, tmp_path: Path, monkeypatch):
+    sync(documents, str(remote))
+    laptop = clone(remote, tmp_path / "laptop")
+    write(laptop / "ap31" / "tracker.os", TRACKER.replace('"a"', '"laptop"'))
+    git(laptop, "commit", "-qam", "laptop")
+    git(laptop, "push", "-q", "origin", "HEAD:main")
+    ours = TRACKER.replace('"a"', '"server"')
+    write(documents / "ap31" / "tracker.os", ours)
+
+    def no_space(*_):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(s, "_merge_by_hunks", no_space)
+        outcome = sync(documents, str(remote))
+    assert outcome.failed_at == "pull" and "No space" in outcome.trouble
+    assert (documents / "ap31" / "tracker.os").read_text(encoding="utf-8") == ours
+    assert sync(documents, str(remote)).pushed
+    assert "<<<<" not in git(remote, "show", "main:ap31/tracker.os")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups")
+def test_a_command_that_takes_too_long_is_stopped_with_all_it_started(documents: Path):
+    sync(documents, None)
+    pack = documents / ".git" / "objects" / "pack" / "tmp_pack_half"
+    with pytest.raises(SyncError, match="longer than"):
+        s._git(documents, "-c", f"alias.slow=!sleep 20 & echo $! > pid; echo x > {pack}; wait",
+               "slow", timeout=0.5)
+    pid = int((documents / "pid").read_text())
+    state = Path(f"/proc/{pid}/stat")
+    if Path("/proc/self").exists():
+        # Ended, though whatever adopted it may not have collected it yet.
+        assert not state.exists() or state.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    else:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    assert not pack.exists()
+
+
+# -- files that are not as expected --------------------------------------------------------------
+
+def test_what_overseer_writes_through_is_not_kept_in_a_folder_set_up_before(documents: Path,
+                                                                            remote: Path):
+    write(documents / ".gitignore", "*.tmp\n*.part\n*.lock\noverseer-cache/")
+    git(documents, "init", "-q")
+    write(documents / "ap31" / "tracker.os.7-3.writing", "half")
+    write(documents / "ap31" / ".icon.png.keeping", "half")
+    sync(documents, str(remote))
+    sync(documents, str(remote))
+    assert not any(p.endswith((".writing", ".keeping")) for p in files_on(remote))
+    lines = (documents / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == len(set(lines)) and lines[:4] == ["*.tmp", "*.part", "*.lock",
+                                                          "overseer-cache/"]
+
+
+def test_a_name_with_quotes_in_it_is_merged(documents: Path, remote: Path, tmp_path: Path):
+    name = 'my "own".os'
+    write(documents / "ap31" / name, TRACKER)
+    sync(documents, str(remote))
+    laptop = clone(remote, tmp_path / "laptop")
+    write(laptop / "ap31" / name, TRACKER.replace('"a"', '"laptop"'))
+    git(laptop, "commit", "-qam", "laptop")
+    git(laptop, "push", "-q", "origin", "HEAD:main")
+    write(documents / "ap31" / name, TRACKER.replace('"a"', '"server"'))
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert outcome.sent == [f"ap31/{name}"]
+
+
+def test_a_name_that_is_not_utf8_is_kept(documents: Path, remote: Path):
+    sync(documents, str(remote))
+    try:
+        write(documents / os.fsdecode(b"ap31/caf\xe9.os"), TRACKER)
+    except (OSError, ValueError):
+        pytest.skip("this system takes no such name")
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert len(outcome.sent) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads anything")
+def test_a_file_that_cannot_be_read_does_not_keep_the_rest_from_the_remote(documents: Path,
+                                                                           remote: Path):
+    write(documents / "ap31" / "closed.os", TRACKER)
+    (documents / "ap31" / "closed.os").chmod(0)
+    git(documents, "init", "-q", "ap31/started")
+    write(documents / "ap31" / "started" / "a.os", TRACKER)
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed and "ap31/tracker.os" in files_on(remote)
+    assert outcome.failed_at == "record"
+    assert "ap31/closed.os" in outcome.trouble and "ap31/started" in outcome.trouble
+
+
+def test_a_folder_with_a_history_of_its_own_is_named_in_the_log(documents: Path, caplog):
+    own = documents / "ap31"
+    git(own, "init", "-q")
+    git(own, "add", "-A")
+    git(own, "-c", "user.name=x", "-c", "user.email=x@localhost", "commit", "-qm", "own")
+    with caplog.at_level(logging.WARNING):
+        sync(documents, None)
+    assert "ap31 has a git history of its own" in caplog.text
+
+
+def test_a_folder_that_is_not_there_is_trouble_and_not_a_crash(tmp_path: Path):
+    outcome = sync(tmp_path / "nowhere", None)
+    assert outcome.trouble and outcome.failed_at == "record"
+
+
+def test_a_branch_whose_name_ends_the_same_is_not_taken_for_ours(documents: Path, remote: Path):
+    sync(documents, str(remote))
+    git(remote, "update-ref", "refs/heads/old/main", "main")
+    git(remote, "update-ref", "-d", "refs/heads/main")
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
 
 
 # -- packing -----------------------------------------------------------------------------------
@@ -333,6 +550,13 @@ def test_many_packs_become_one(documents: Path, monkeypatch):
     assert len(git(documents, "log", "--oneline").splitlines()) == 5
 
 
+def test_git_packs_with_one_thread_and_little_memory(documents: Path):
+    sync(documents, None)
+    asked = {name: s._git(documents, "config", name).stdout.strip()
+             for name in ("pack.threads", "pack.windowMemory", "gc.auto")}
+    assert asked == {"pack.threads": "1", "pack.windowMemory": "32m", "gc.auto": "0"}
+
+
 # -- a file too large for the remote ------------------------------------------------------------
 
 def test_a_file_too_large_once_is_folded_out_of_the_unsent_history(documents: Path, remote: Path,
@@ -359,6 +583,7 @@ def test_a_file_too_large_once_is_folded_out_of_the_unsent_history(documents: Pa
 @pytest.mark.parametrize("typed", ["AxelStrem/docs", "https://github.com/AxelStrem/docs",
                                    "https://github.com/AxelStrem/docs/",
                                    "https://github.com/AxelStrem/docs.git",
+                                   "github.com/AxelStrem/docs",
                                    "git@github.com:AxelStrem/docs.git"])
 def test_a_repository_is_understood_however_it_is_typed(typed: str):
     assert remote_url(typed).removesuffix(".git") == "https://github.com/AxelStrem/docs"
@@ -407,7 +632,7 @@ def test_a_repository_without_a_token_is_refused(documents: Path):
         settings({"SYNC_DOCUMENTS": str(documents), "GITHUB_REPO": "a/b"})
 
 
-@pytest.mark.parametrize("minutes", ["0", "-5", "soon"])
+@pytest.mark.parametrize("minutes", ["0", "-5", "soon", "nan", "inf", "1e9"])
 def test_an_interval_that_is_not_a_positive_number_is_refused(documents: Path, minutes: str):
     with pytest.raises(SyncError, match="SYNC_EVERY_MINUTES"):
         settings({"SYNC_DOCUMENTS": str(documents), "SYNC_EVERY_MINUTES": minutes})

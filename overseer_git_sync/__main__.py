@@ -17,8 +17,10 @@ from .sync import TOKEN_VARIABLE, SyncError, redacted, remote_url, sync
 
 log = logging.getLogger("overseer_git_sync")
 
-#: Secrebot's own sync runs every quarter of an hour.
 DEFAULT_MINUTES = 15.0
+
+#: A year. Past some length the system's timers refuse to wait.
+MOST_MINUTES = 366 * 24 * 60
 
 
 @dataclass
@@ -44,8 +46,9 @@ def settings(environ: dict[str, str] | os._Environ = os.environ) -> Settings:
         minutes = float(raw) if raw else DEFAULT_MINUTES
     except ValueError:
         raise SyncError(f"SYNC_EVERY_MINUTES is {raw!r}, not a number of minutes") from None
-    if minutes <= 0:
-        raise SyncError("SYNC_EVERY_MINUTES must be more than 0")
+    # Written so that `nan`, which compares as false to everything, is refused too.
+    if not 0 < minutes <= MOST_MINUTES:
+        raise SyncError("SYNC_EVERY_MINUTES must be more than 0, and a year at most")
     return Settings(documents, url, (environ.get("GIT_BRANCH") or "main").strip(), minutes)
 
 
