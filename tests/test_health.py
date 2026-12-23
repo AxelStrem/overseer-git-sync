@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.server
 import json
 import logging
-import os
 import signal
 import tempfile
 import threading
@@ -119,7 +118,7 @@ def looping(documents: Path, monkeypatch):
         def counted(*args):
             made.append(1)
             if len(made) == passes:
-                os.kill(os.getpid(), signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
             return one_pass(*args)
 
         monkeypatch.setattr(program, "sync", counted)

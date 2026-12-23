@@ -1,7 +1,8 @@
-FROM python:3.13-slim
+FROM python:3.14-slim
 
+# tzdata-legacy has the older time zone names, such as US/Eastern, which Debian keeps apart.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git gosu tzdata \
+    && apt-get install -y --no-install-recommends git gosu tzdata tzdata-legacy \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

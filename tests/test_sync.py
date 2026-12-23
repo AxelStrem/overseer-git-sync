@@ -457,6 +457,7 @@ def test_what_overseer_writes_through_is_not_kept_in_a_folder_set_up_before(docu
                                                           "overseer-cache/"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows allows no quotes in a name")
 def test_a_name_with_quotes_in_it_is_merged(documents: Path, remote: Path, tmp_path: Path):
     name = 'my "own".os'
     write(documents / "ap31" / name, TRACKER)
