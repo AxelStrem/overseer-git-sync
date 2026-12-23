@@ -419,6 +419,7 @@ def test_a_merge_that_fails_halfway_is_undone_and_done_by_the_next_pass(
     assert outcome.failed_at == "pull" and "No space" in outcome.trouble
     assert (documents / "ap31" / "tracker.os").read_text(encoding="utf-8") == ours
     assert sync(documents, str(remote)).pushed
+    assert not git(documents, "status", "--porcelain").strip()
     assert "<<<<" not in git(remote, "show", "main:ap31/tracker.os")
 
 
@@ -677,3 +678,263 @@ def test_a_pass_made_by_hand_is_made_at_once_where_there_is_no_user_to_change_to
         by_hand, documents: Path, user: int, run_as: str | None):
     assert by_hand(user, run_as) == 0
     assert (documents / ".git").exists()
+
+
+# -- a merge is worked out beside the documents ------------------------------------------------
+
+ENTRY = '        - { - title = "a" }\n'
+
+
+def entry(title: str) -> str:
+    return ENTRY.replace('"a"', f'"{title}"')
+
+
+def from_a_laptop(remote: Path, where: Path, files: dict[str, str]) -> Path:
+    laptop = where if where.exists() else clone(remote, where)
+    for name, text in files.items():
+        write(laptop / name, text)
+    git(laptop, "add", "--all", "--force")
+    git(laptop, "commit", "-qm", "laptop")
+    git(laptop, "push", "-q", "origin", "HEAD:main")
+    return laptop
+
+
+def test_a_folder_left_in_the_middle_of_a_merge_never_has_its_markers_pushed(
+        documents: Path, remote: Path, tmp_path: Path, caplog):
+    tracker = documents / "ap31" / "tracker.os"
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop",
+                  {"ap31/tracker.os": TRACKER.replace(ENTRY, ENTRY + entry("laptop"))})
+    write(tracker, TRACKER.replace(ENTRY, ENTRY + entry("server")))
+    s.commit(documents)
+    s._fetch(documents, str(remote), "main")
+    # What the sync did in the folder itself before, and was killed after.
+    subprocess.run(["git", "merge", "upstream/main"], cwd=documents, capture_output=True)
+    marked = tracker.read_text(encoding="utf-8")
+    assert "<<<<<<< HEAD" in marked
+    write(tracker, marked.replace("tab t {\n", "tab t {\n    int late = 1\n"))
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    expected = TRACKER.replace("tab t {\n", "tab t {\n    int late = 1\n").replace(
+        ENTRY, ENTRY + entry("server") + entry("laptop"))
+    assert git(remote, "show", "main:ap31/tracker.os") == expected
+    assert tracker.read_text(encoding="utf-8") == expected
+    assert "in the middle of a merge" in caplog.text
+
+
+def test_markers_that_do_not_pair_up_give_way_to_the_servers_recorded_copy():
+    assert s._without_markers(b"a\n<<<<<<< HEAD\nb\n") is None
+    assert s._without_markers(b"a\n>>>>>>> upstream/main\n") is None
+    assert s._without_markers(b"a\n=======\nb\n") == b"a\n=======\nb\n"
+    assert s._without_markers(b"<<<<<<< HEAD\r\nb\r\n||||||| c\nx\n=======\r\nc\r\n"
+                              b">>>>>>> upstream/main\r\nd") == b"b\r\nd"
+
+
+def writing_before_the_folder_takes_it(monkeypatch, write_now) -> list[int]:
+    """The server writes just as a merge that was worked out is about to be taken."""
+    take_in, tries = s._take_in, []
+
+    def late(*args):
+        tries.append(1)
+        write_now(len(tries))
+        return take_in(*args)
+
+    monkeypatch.setattr(s, "_take_in", late)
+    return tries
+
+
+def test_a_document_written_while_a_merge_is_worked_out_is_kept_and_sent(
+        documents: Path, remote: Path, tmp_path: Path, monkeypatch):
+    tracker = documents / "ap31" / "tracker.os"
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop",
+                  {"ap31/tracker.os": TRACKER.replace(ENTRY, ENTRY + entry("laptop"))})
+    write(tracker, TRACKER.replace(ENTRY, ENTRY + entry("server")))
+    tries = writing_before_the_folder_takes_it(monkeypatch, lambda n: n == 1 and write(
+        tracker, TRACKER.replace(ENTRY, ENTRY + entry("server") + entry("late"))))
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert len(tries) == 2
+    expected = TRACKER.replace(ENTRY, ENTRY + entry("server") + entry("late") + entry("laptop"))
+    assert tracker.read_text(encoding="utf-8") == expected
+    assert git(remote, "show", "main:ap31/tracker.os") == expected
+
+
+def test_a_document_written_at_every_try_is_left_for_the_next_pass(
+        documents: Path, remote: Path, tmp_path: Path, monkeypatch):
+    tracker = documents / "ap31" / "tracker.os"
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop",
+                  {"ap31/tracker.os": TRACKER.replace(ENTRY, ENTRY + entry("laptop"))})
+    with monkeypatch.context() as patched:
+        tries = writing_before_the_folder_takes_it(patched, lambda n: write(
+            tracker, TRACKER.replace(ENTRY, ENTRY + entry(f"late {n}"))))
+        outcome = sync(documents, str(remote))
+    assert len(tries) == s.TRIES and outcome.failed_at == "pull"
+    assert "were being written" in outcome.trouble and "next pass" in outcome.trouble
+    assert "resolve" not in outcome.trouble
+    assert tracker.read_text(encoding="utf-8") == TRACKER.replace(ENTRY, ENTRY + entry("late 3"))
+    assert sync(documents, str(remote)).pushed
+    sent = git(remote, "show", "main:ap31/tracker.os")
+    assert entry("late 3") in sent and entry("laptop") in sent
+
+
+@pytest.mark.parametrize("diverged", [True, False])
+def test_an_ignored_file_is_not_overwritten_by_the_remotes(
+        documents: Path, remote: Path, tmp_path: Path, diverged: bool):
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop", {"notes.tmp": "the laptop's\n"})
+    write(documents / "notes.tmp", "the server's\n")
+    if diverged:
+        write(documents / "more.os", "int a = 1\n")
+    outcome = sync(documents, str(remote))
+    assert (documents / "notes.tmp").read_text(encoding="utf-8") == "the server's\n"
+    assert outcome.failed_at == "pull" and "notes.tmp" in outcome.trouble
+
+
+@pytest.mark.parametrize("stopped", ["after the files", "within a file", "between two files"])
+def test_a_pass_killed_while_the_folder_takes_a_merge_loses_and_doubles_nothing(
+        documents: Path, remote: Path, tmp_path: Path, monkeypatch, stopped: str):
+    tracker = documents / "ap31" / "tracker.os"
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop",
+                  {"ap31/tracker.os": TRACKER.replace(ENTRY, ENTRY + entry("laptop"))})
+    write(tracker, TRACKER.replace(ENTRY, ENTRY + entry("server")))
+    merged = TRACKER.replace(ENTRY, ENTRY + entry("server") + entry("laptop"))
+
+    class Killed(BaseException):
+        pass
+
+    git_as_it_is = s._git
+
+    def killed(directory, *args, **kwargs):
+        if args[:2] == ("merge", "--ff-only"):
+            # Git removes a file, writes it anew, and moves HEAD once every file is there.
+            tracker.unlink()
+            if stopped != "between two files":
+                write(tracker, merged if stopped == "after the files" else merged[:60])
+            raise Killed
+        return git_as_it_is(directory, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(s, "_git", killed)
+        with pytest.raises(Killed):
+            sync(documents, str(remote))
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert tracker.read_text(encoding="utf-8") == merged
+    assert git(remote, "show", "main:ap31/tracker.os") == merged
+    assert not git(documents, "for-each-ref", s.TAKING_IN).strip()
+
+
+def test_a_document_deleted_here_and_changed_on_the_remote_leaves_the_folder_alone(
+        documents: Path, remote: Path, tmp_path: Path):
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop",
+                  {"ap31/tracker.os": TRACKER.replace('"a"', '"laptop"')})
+    (documents / "ap31" / "tracker.os").unlink()
+    outcome = sync(documents, str(remote))
+    assert outcome.failed_at == "pull" and "ap31/tracker.os" in outcome.trouble
+    assert not (documents / "ap31" / "tracker.os").exists()
+    assert not git(documents, "status", "--porcelain").strip()
+
+
+def test_a_file_that_is_no_document_changed_on_both_sides_is_the_remotes(
+        documents: Path, remote: Path, tmp_path: Path):
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop", {"ap31/images/shot.png": "the laptop's"})
+    write(documents / "ap31" / "images" / "shot.png", "the server's")
+    assert sync(documents, str(remote)).pushed
+    assert (documents / "ap31" / "images" / "shot.png").read_text() == "the laptop's"
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_last_line_taken_out_meanwhile_is_not_taken_for_a_file_cut_short(
+        documents: Path, remote: Path, tmp_path: Path, monkeypatch, killed: bool):
+    notes = documents / "notes.os"
+    write(notes, "int a = 1\nint b = 2\n")
+    sync(documents, str(remote))
+    from_a_laptop(remote, tmp_path / "laptop",
+                  {"notes.os": "int a = 1\nint b = 2\nint c = 3\n"})
+    write(documents / "more.os", "int d = 4\n")
+    if killed:
+        s.commit(documents)
+        s._fetch(documents, str(remote), "main")
+        git(documents, "update-ref", s.TAKING_IN, "upstream/main")
+        write(notes, "int a = 1\n")
+        later = notes.stat().st_mtime + 2 * s.TAKING_IN_TIMEOUT
+        os.utime(notes, (later, later))
+    else:
+        writing_before_the_folder_takes_it(monkeypatch,
+                                           lambda n: n == 1 and write(notes, "int a = 1\n"))
+    sync(documents, str(remote))
+    assert "int b" not in notes.read_text(encoding="utf-8")
+
+
+def test_a_disk_that_fills_while_the_folder_takes_a_merge_cuts_no_document_short(
+        documents: Path, remote: Path, tmp_path: Path, monkeypatch):
+    tracker = documents / "ap31" / "tracker.os"
+    sync(documents, str(remote))
+    theirs = TRACKER.replace(ENTRY, ENTRY + entry("laptop"))
+    from_a_laptop(remote, tmp_path / "laptop", {"ap31/tracker.os": theirs})
+    git_as_it_is, full = s._git, [True]
+
+    def filling(directory, *args, **kwargs):
+        if args[:2] == ("merge", "--ff-only") and full.pop():
+            full.append(False)
+            write(tracker, theirs[:60])
+            return subprocess.CompletedProcess(args, 128, "", "fatal: unable to write file")
+        return git_as_it_is(directory, *args, **kwargs)
+
+    monkeypatch.setattr(s, "_git", filling)
+    sync(documents, str(remote))
+    assert sync(documents, str(remote)).pushed
+    assert tracker.read_text(encoding="utf-8") == theirs
+    assert git(remote, "show", "main:ap31/tracker.os") == theirs
+    assert theirs[:60] not in git(remote, "log", "-p", "--format=", "main").split("\n+")
+
+
+@pytest.mark.parametrize("had_come_to_it", [True, False])
+def test_what_the_server_and_the_remote_add_after_a_killed_merge_is_there_once(
+        documents: Path, remote: Path, tmp_path: Path, had_come_to_it: bool):
+    tracker = documents / "ap31" / "tracker.os"
+    write(documents / "gone.os", "int a = 1\n")
+    sync(documents, str(remote))
+    laptop = clone(remote, tmp_path / "laptop")
+    (laptop / "gone.os").unlink()
+    from_a_laptop(remote, laptop, {
+        "ap31/tracker.os": TRACKER.replace(ENTRY, ENTRY + entry("laptop")),
+        "gone.os/new.os": "int b = 2\n"})
+    write(tracker, TRACKER.replace(ENTRY, ENTRY + entry("server")))
+    s.commit(documents)
+    s._fetch(documents, str(remote), "main")
+    merged, _, _ = s._merge(documents, s._head(documents, "upstream/main"), "main")
+    # Killed with the note made, and the tracker written or not; then both sides go on.
+    git(documents, "update-ref", s.TAKING_IN, merged)
+    write(tracker, TRACKER.replace(ENTRY, ENTRY + entry("server") + (
+        entry("laptop") if had_come_to_it else "") + entry("late")))
+    from_a_laptop(remote, laptop, {"ap31/tracker.os": TRACKER.replace(
+        ENTRY, ENTRY + entry("laptop") + entry("laptop again"))})
+    outcome = sync(documents, str(remote))
+    assert outcome.pushed, outcome.trouble
+    sent = git(remote, "show", "main:ap31/tracker.os")
+    assert sent == tracker.read_text(encoding="utf-8")
+    for title in ("a", "server", "laptop", "late", "laptop again"):
+        assert sent.count(f'"{title}"') == 1, title
+    assert (documents / "gone.os" / "new.os").read_text(encoding="utf-8") == "int b = 2\n"
+
+
+def test_filling_an_empty_folder_is_finished_after_a_kill(documents: Path, remote: Path,
+                                                          tmp_path: Path):
+    sync(documents, str(remote))
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    s.ensure_repository(fresh, "main")
+    s._fetch(fresh, str(remote), "main")
+    git(fresh, "update-ref", s.TAKING_IN, "upstream/main")
+    write(fresh / "ap31" / "tracker.os", TRACKER[:20])
+    outcome = sync(fresh, str(remote))
+    assert outcome.pushed, outcome.trouble
+    assert (fresh / "ap31" / "tracker.os").read_text(encoding="utf-8") == TRACKER
+    assert (fresh / "ap31" / "images" / "shot.png").exists()
+    assert git(fresh, "rev-parse", "HEAD") == git(remote, "rev-parse", "main")

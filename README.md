@@ -30,6 +30,11 @@ document is committed and pushed. The repository should be empty, or hold only a
 
 ## Merging
 
+A merge is worked out beside the documents, inside the folder's history, and the folder takes only
+the finished result: a document never holds a conflict's markers. When one was written meanwhile,
+its new text is recorded and the merge worked out again, three times at most; after that it is
+left to the next pass.
+
 A document changed on both sides is merged place by place. Where both added lines at the same
 spot - an entry at the end of the same list - both are kept, the server's first. Where both
 changed the same lines, the server's lines win, and the log names the document: the remote's
@@ -40,8 +45,9 @@ taken from the repository.
 `overseer-writes.jsonl`, the server's journal of writes, is only ever appended to, and is merged
 by keeping both sides' lines.
 
-A file deleted on one side and changed on the other cannot be decided, and the merge is undone:
-the folder is left as it was and the log says so. Pull the history, resolve it, and push.
+A document deleted on the server and changed on the remote, or any other file deleted on the remote
+and changed on the server, cannot be decided: the folder is left as it was and the log says so.
+Pull the history, resolve it, and push.
 
 ## What is kept
 
@@ -175,7 +181,9 @@ pip install pytest
 python -m pytest
 ```
 
-The tests sync against bare repositories on disk. A tag `v<version>`, matching `pyproject.toml`,
+Outside the image it needs git 2.38 or newer. The tests sync against bare repositories on disk.
+
+A tag `v<version>`, matching `pyproject.toml`,
 builds the image, tries it, and pushes it to `ghcr.io/axelstrem/overseer-git-sync`.
 
 To release, run the **Release** workflow from the Actions tab and choose patch, minor or major: it

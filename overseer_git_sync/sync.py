@@ -8,7 +8,8 @@ changed under it within a couple of seconds, so a pull into the folder needs not
 The rules every pass keeps:
 
 - No document in the folder is ever thrown away. A first start in a folder full of documents commits
-  them; a merge either settles into documents the server can read or is undone.
+  them; a merge is worked out beside the folder, which takes only a finished one, and only while
+  no document it changes was written meanwhile.
 - The token never touches the disk. Git asks for it through a credential helper that reads it
   from the environment, and every message git writes is redacted before it is logged.
 - The history is packed as it grows, so it never fills the disk the documents live on, and with
@@ -31,6 +32,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -62,6 +64,19 @@ ATTRIBUTES = f"{JOURNAL} merge=union\n"
 #: through `<name>.<n>-<n>.writing`, an icon through `.<name>.keeping` - and its disk cache, should
 #: a host put it inside the folder. Its undo store hides itself.
 IGNORED = "*.tmp\n*.part\n*.lock\n*.writing\n.*.keeping\noverseer-cache/\n"
+
+#: Names the commit the folder is being moved on to, for as long as that takes.
+TAKING_IN = "refs/overseer-git-sync/taking-in"
+
+#: What moving the folder on may take, in seconds.
+TAKING_IN_TIMEOUT = 120.0
+
+#: What git says when it changed nothing, as a file was written that it would have changed.
+_REFUSED = re.compile(r"would be (overwritten|removed) by merge|would lose untracked files")
+
+#: How often a pass works a merge out again because a document was written meanwhile. The server's
+#: journal is in most merges and grows with every write, so on a busy server this is common.
+TRIES = 3
 
 #: The largest file GitHub takes. One past it anywhere in the history refuses the whole push, even
 #: when a later commit has put the file right.
@@ -278,7 +293,7 @@ def _in_plain_words(said: str) -> str:
 
 
 def _blob(directory: Path, spec: str) -> bytes | None:
-    """A file as git holds it - `:2:path` is the server's side of a conflict - or None."""
+    """A file as git holds it, by its blob or as `<commit>:<path>`, or None."""
     try:
         result = _run(["git", "-c", f"safe.directory={Path(directory).resolve()}", "show", spec],
                       directory, 120)
@@ -532,7 +547,9 @@ def seed_from_remote(directory: Path, url: str, branch: str = "main") -> bool:
     ensure_repository(directory, branch)
     if _fetch(directory, url, branch) is None:
         return False
+    _git(directory, "update-ref", TAKING_IN, f"{REMOTE}/{branch}")
     _git(directory, "checkout", "-f", "-B", branch, f"{REMOTE}/{branch}")
+    _git(directory, "update-ref", "-d", TAKING_IN)
     log.info("took the documents from the remote")
     return True
 
@@ -552,87 +569,322 @@ def _pull(directory: Path, url: str, branch: str) -> list[Overruled]:
     """Take in what was changed on the remote. Returns the documents where something of the
     remote's was not taken.
 
-    The folder is never left in a state the server cannot read: a conflict is settled - see
-    `_settle_conflicts` - or the merge is undone."""
+    The merge is worked out beside the documents, in git's own store, and the folder takes only
+    the finished result: nobody ever reads a document with a conflict's markers in it, and a pass
+    killed while working it out has changed nothing. Git refuses the result when a file it would change was
+    written meanwhile; that write is then recorded and the merge worked out again."""
     remote_head = _fetch(directory, url, branch)
     if not remote_head:
         return []
-    if not _git(directory, "merge-base", "--is-ancestor", remote_head, "HEAD",
-                check=False).returncode:
-        return []
-    try:
-        return _merge(directory, branch)
-    except TROUBLE:
-        # A disk that filled halfway, say. Left as it is, the next pass would record the
-        # conflict's markers as the document. With no merge begun, this does nothing.
-        _git(directory, "merge", "--abort", check=False)
-        raise
+    for _ in range(TRIES):
+        if _is_in(directory, remote_head, "HEAD"):
+            return []
+        merged, settled, overruled = _merge(directory, remote_head, branch)
+        refused = _take_in(directory, merged)
+        if refused is None:
+            if settled:
+                log.info("merged the remote's changes, settling %s", ", ".join(settled))
+            else:
+                log.info("took in changes from the remote")
+            for o in overruled:
+                log.warning("kept the server's %s of %s over the remote's",
+                            "copy" if o.places is None else f"lines in {o.places} places", o.path)
+            return overruled
+        changed, _ = commit(directory, branch=branch)
+        if not changed:
+            # Nothing was written, so trying again would end the same: a file `.gitignore` leaves
+            # out of the history is in the way of one the remote has, say.
+            raise SyncError(f"the remote's changes could not be put into the folder: {refused}")
+    raise SyncError("the documents were being written while the remote's changes were taken in; "
+                    "the next pass tries again")
 
 
-def _merge(directory: Path, branch: str) -> list[Overruled]:
+def _is_in(directory: Path, commit: str, other: str) -> bool:
+    """Whether a commit is part of another's history."""
+    return not _git(directory, "merge-base", "--is-ancestor", commit, other,
+                    check=False).returncode
+
+
+def _merge(directory: Path, remote_head: str,
+           branch: str) -> tuple[str, list[str], list[Overruled]]:
+    """Work out the folder's history merged with the remote's, touching no file in the folder.
+    Returns the commit, the paths whose conflicts were settled, and the documents where something
+    of the remote's was not taken."""
+    head = _head(directory)
+    if head is None or _is_in(directory, head, remote_head):
+        return remote_head, [], []
     # Unrelated histories on a first start beside a remote that already holds documents.
-    merged = _git(directory, "merge", "--no-edit", "--no-verify", "--allow-unrelated-histories",
-                  f"{REMOTE}/{branch}", check=False)
-    if not merged.returncode:
-        log.info("took in changes from the remote")
-        return []
-    settled, left, overruled = _settle_conflicts(directory)
-    # A merge can fail with nothing conflicted - an incoming file that would overwrite an
-    # untracked one - and settling nothing must not read as settling everything.
-    if left or not settled:
-        raise SyncError("changes on the remote conflict with the server's documents, so "
-                        "they were left alone. Pull the history, resolve it, and push: "
-                        + redacted(merged.stdout + merged.stderr).strip()[:200])
-    _git(directory, "commit", "--no-edit", "--no-verify", "--quiet")
-    log.info("merged the remote's changes, settling %s", ", ".join(settled))
-    for o in overruled:
-        log.warning("kept the server's %s of %s over the remote's",
-                    "copy" if o.places is None else f"lines in {o.places} places", o.path)
-    return overruled
+    worked_out = _git(directory, "merge-tree", "--write-tree", "-z", "--allow-unrelated-histories",
+                      head, remote_head, check=False)
+    if worked_out.returncode not in (0, 1):
+        raise SyncError(f"git merge-tree failed: {redacted(worked_out.stderr).strip()[:300]}")
+    # The tree, then a line for each side of each conflict, then nothing, then words.
+    tree, *rest = worked_out.stdout.split("\0")
+    settled: list[str] = []
+    overruled: list[Overruled] = []
+    if worked_out.returncode:
+        conflicts: dict[str, dict[int, tuple[str, str]]] = {}
+        for line in rest[:rest.index("")]:
+            about, path = line.split("\t", 1)
+            mode, blob, stage = about.split(" ")
+            conflicts.setdefault(path, {})[int(stage)] = (mode, blob)
+        tree, overruled = _settle_conflicts(directory, tree, conflicts)
+        settled = list(conflicts)
+    merged = _git(directory, "commit-tree", tree, "-p", head, "-p", remote_head, "-m",
+                  f"Merge {REMOTE}/{branch}").stdout.strip()
+    return merged, settled, overruled
 
 
-def _settle_conflicts(directory: Path) -> tuple[list[str], list[str], list[Overruled]]:
-    """Decide a conflicted merge by what each file is. Returns what was settled, what is still
-    unresolved, and the documents where something of the remote's was not taken.
+def _settle_conflicts(directory: Path, tree: str, conflicts: dict[str, dict[int, tuple[str, str]]],
+                      ) -> tuple[str, list[Overruled]]:
+    """Decide a conflicted merge by what each file is. Takes the tree git made of it, and the mode
+    and blob of each side of each conflict, by git's numbers: 1 the common ancestor, 2 the
+    server's, 3 the remote's. Returns the tree with the conflicts settled, and the documents
+    where something of the remote's was not taken.
 
       documents  - merged place by place (`_merge_by_hunks`); where both sides changed the same
                    lines, the server's win: it holds records nothing else has.
       the rest   - the remote's copy wins: it was changed deliberately and sent here.
 
-    A file deleted on one side and changed on the other is left unresolved, for the merge to be
-    undone over: that one needs a person."""
-    def unresolved() -> list[str]:
-        return _paths(_git(directory, "diff", "-z", "--name-only", "--diff-filter=U").stdout)
-
-    settled: list[str] = []
+    A file whose winning side deleted it cannot be decided: that one needs a person."""
     overruled: list[Overruled] = []
-    for path in unresolved():
-        if path.endswith(".os"):
-            merged = _merge_by_hunks(directory, path)
-            if merged is not None:
+    entries: list[str] = []
+    undecided: list[str] = []
+    for path, sides in conflicts.items():
+        document = path.endswith(".os")
+        winner = sides.get(2 if document else 3)
+        if winner is None:
+            undecided.append(path)
+            continue
+        mode, blob = winner
+        if document:
+            merged = None
+            if len(sides) == 3:
+                merged = _merge_by_hunks(directory, path, *(sides[n][1] for n in (2, 1, 3)))
+            if merged is None:
+                overruled.append(Overruled(path, None))
+            else:
                 text, places = merged
-                (directory / path).write_bytes(text)
+                blob = _store(directory, text)
                 if places:
                     overruled.append(Overruled(path, places))
-            elif _git(directory, "checkout", "--ours", "--", path, check=False).returncode:
-                continue
-            else:
-                overruled.append(Overruled(path, None))
-        elif _git(directory, "checkout", "--theirs", "--", path, check=False).returncode:
+        entries.append(f"{mode} {blob} 0\t{path}\0")
+    if undecided:
+        raise SyncError("changes on the remote conflict with the server's documents, so they were "
+                        "left alone. Pull the history, resolve it, and push. Changed on one side "
+                        "and deleted, moved or replaced on the other: "
+                        + redacted(", ".join(undecided))[:300])
+    with tempfile.TemporaryDirectory() as scratch:
+        # An index of its own: the folder's says what is in the folder, which is not changed yet.
+        aside = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        _git(directory, "read-tree", tree, env=aside)
+        _git(directory, "update-index", "-z", "--index-info", input="".join(entries), env=aside)
+        return _git(directory, "write-tree", env=aside).stdout.strip(), overruled
+
+
+def _take_in(directory: Path, commit: str) -> str | None:
+    """Move the folder on to a commit its own history is part of. Returns None, or git's words
+    when it refused, having changed nothing: a file the commit changes was written meanwhile.
+
+    The commit is noted down first, so that what a kill or a full disk leaves half done is made
+    good (`_finish_taking_in`), by this pass or by the next."""
+    _git(directory, "update-ref", TAKING_IN, commit)
+    taken = _git(directory, "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", commit,
+                 check=False, timeout=TAKING_IN_TIMEOUT, env={"LC_ALL": "C"})
+    if taken.returncode:
+        if not _REFUSED.search(taken.stderr) and _content_changed(directory):
+            # Git looks at every file before it touches one, so this came in the middle.
+            _finish_taking_in(directory)
+            return None
+        _git(directory, "update-ref", "-d", TAKING_IN)
+        return redacted(taken.stderr or taken.stdout).strip()[:300]
+    _git(directory, "update-ref", "-d", TAKING_IN)
+    return None
+
+
+def _finish_taking_in(directory: Path) -> None:
+    """Finish putting a commit into the folder where git was stopped at it.
+
+    Git writes the files one by one, and only then moves the history on. Recorded like that, a
+    file cut short would be passed on as a change made here, and what the remote added would be
+    taken for the server's own and merged in a second time. So the rest of the commit's files are
+    written, and the history moved on to it. A document the server wrote since keeps that: it is
+    merged with the commit's, unless it was written on top of it."""
+    commit = _head(directory, TAKING_IN)
+    if not commit:
+        return
+    head = _head(directory)
+    if head != commit and (head is None or _is_in(directory, head, commit)):
+        try:
+            noted = (directory / ".git" / TAKING_IN).stat().st_mtime
+        except OSError:
+            noted = None
+        had = _files_in(directory, head) if head else {}
+        has = _files_in(directory, commit)
+        # What goes comes first: a folder may be where the commit has a file, or the reverse.
+        for path in had.keys() - has.keys():
+            file = directory / path
+            if had[path][0].startswith("100") and _content(file) == _blob(directory, had[path][1]):
+                file.unlink()
+                _remove_empty_folders(file.parent, directory)
+        for path, (mode, blob) in has.items():
+            if had.get(path) != (mode, blob):
+                _finish_file(directory, path, mode, blob, had.get(path), noted, first=head is None)
+        _git(directory, "update-ref", "HEAD", commit)
+        log.warning("finished taking in changes that a stopped pass left half done")
+    _git(directory, "update-ref", "-d", TAKING_IN)
+
+
+def _finish_file(directory: Path, path: str, mode: str, blob: str, before: tuple[str, str] | None,
+                 noted: float | None, first: bool) -> None:
+    """Bring one file to what the commit being taken in has. `before` is the file as it was,
+    `noted` when git began, and `first` whether the folder is being filled for the first time."""
+    file = directory / path
+    if not mode.startswith("100"):
+        if mode == "120000":
+            _git(directory, "checkout", TAKING_IN, "--", path)
+        return
+    whole = _blob(directory, blob)
+    if whole is None:
+        raise SyncError(f"git cannot read {path} as the remote has it")
+    found = _content(file)
+    if found == whole:
+        return
+    old = _blob(directory, before[1]) if before else None
+    if not (found is None or found == old or _cut_short(file, found, whole, noted)
+            or first and path in (".gitattributes", ".gitignore")):  # Those the sync made itself.
+        # The server wrote it, on top of the old one or of the new: whichever is nearer.
+        if old is None or _lines_apart(found, whole) < _lines_apart(found, old):
+            return
+        written = _store(directory, found)
+        merged = _merge_by_hunks(directory, path, written, before[1], blob)
+        if merged is None or merged[0] == found:
+            return
+        whole = merged[0]
+    _replace(file, whole, 0o755 if mode == "100755" else 0o644)
+
+
+def _cut_short(file: Path, found: bytes, whole: bytes, noted: float | None) -> bool:
+    """Whether a file is one git was stopped in the middle of writing. One written long after git
+    was stopped is not: there someone took out the last lines."""
+    return whole.startswith(found) and not (
+        noted and file.stat().st_mtime > noted + TAKING_IN_TIMEOUT + 1)
+
+
+def _lines_apart(one: bytes, other: bytes) -> int:
+    """How many lines are in one text and not in the other."""
+    a, b = Counter(one.split(b"\n")), Counter(other.split(b"\n"))
+    return sum(((a - b) + (b - a)).values())
+
+
+def _content(file: Path) -> bytes | None:
+    """What an ordinary file holds, or None where there is none."""
+    return file.read_bytes() if file.is_file() and not file.is_symlink() else None
+
+
+def _remove_empty_folders(folder: Path, top: Path) -> None:
+    """Remove a folder git would not keep, and those above it, up to the documents' own."""
+    while folder != top:
+        try:
+            folder.rmdir()
+        except OSError:
+            return
+        folder = folder.parent
+
+
+def _store(directory: Path, content: bytes) -> str:
+    """Put a file's content into git's store. Returns its blob."""
+    return _git(directory, "hash-object", "-w", "--stdin",
+                input=content.decode("utf-8", "surrogateescape")).stdout.strip()
+
+
+def _content_changed(directory: Path) -> bool:
+    """Whether any file in the folder differs from what was last recorded."""
+    return bool(_git(directory, "status", "--porcelain").stdout.strip())
+
+
+def _files_in(directory: Path, commit: str) -> dict[str, tuple[str, str]]:
+    """The mode and blob of every file in a commit."""
+    found = {}
+    for line in _paths(_git(directory, "ls-tree", "-r", "-z", commit).stdout):
+        about, path = line.split("\t", 1)
+        mode, _, blob = about.split(" ")
+        found[path] = (mode, blob)
+    return found
+
+
+def _replace(file: Path, content: bytes, mode: int) -> None:
+    """Write a file so that whoever reads it finds the old one or the new, whole. The name it goes
+    through is one `.gitignore` leaves out."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    fresh = file.with_name(f"{file.name}.sync.writing")
+    try:
+        fresh.write_bytes(content)
+        fresh.chmod(mode)
+        os.replace(fresh, file)
+    except OSError:
+        fresh.unlink(missing_ok=True)
+        raise
+
+
+def _leave_old_merge(directory: Path) -> None:
+    """Get a folder out of the middle of a merge. Older versions merged in the folder itself, and
+    one that was killed left the conflicts' markers in the documents, for the next pass to record.
+
+    The server's side of each is kept, and all that is outside them, which may have been written
+    since. What the remote changed comes back with this pass's own merge."""
+    if not _head(directory, "MERGE_HEAD"):
+        return
+    log.warning("the folder was left in the middle of a merge; taking it out of it")
+    for path in _paths(_git(directory, "diff", "--name-only", "-z", "HEAD").stdout):
+        file = directory / path
+        if file.is_symlink() or not file.is_file():
             continue
-        _git(directory, "add", "--", path, check=False)
-        settled.append(path)
-    return settled, unresolved(), overruled
+        found = file.read_bytes()
+        cleared = _without_markers(found)
+        if cleared is None:
+            cleared = _blob(directory, f"HEAD:{path}")
+        if cleared is not None and cleared != found:
+            _replace(file, cleared, stat.S_IMODE(file.stat().st_mode))
+            log.warning("took the markers of an unfinished merge out of %s", path)
+    _git(directory, "merge", "--quit")
 
 
-def _merge_by_hunks(directory: Path, path: str) -> tuple[bytes, int] | None:
-    """A conflicted document merged place by place: the merged text and how many places kept the
-    server's lines over the remote's, or None if it cannot be merged this way.
+def _without_markers(text: bytes) -> bytes | None:
+    """A file git left conflict markers in, with the server's side of each; None when they do not
+    pair up. A line that only looks like the middle of a conflict is left where it is."""
+    out: list[bytes] = []
+    part: str | None = None
+    for line in re.findall(rb"[^\n]*\n|[^\n]+", text):
+        bare = line.rstrip(b"\r\n")
+        if bare == b"<<<<<<< HEAD":
+            if part:
+                return None
+            part = "server"
+        elif bare.startswith(b">>>>>>> " + REMOTE.encode() + b"/"):
+            if part != "remote":
+                return None
+            part = None
+        elif part == "server" and bare.startswith(b"||||||| "):
+            part = "base"
+        elif part in ("server", "base") and bare == b"=======":
+            part = "remote"
+        elif part in (None, "server"):
+            out.append(line)
+    return None if part else b"".join(out)
+
+
+def _merge_by_hunks(directory: Path, path: str, server: str, base: str,
+                    remote: str) -> tuple[bytes, int] | None:
+    """A conflicted document merged place by place, from the blobs of its three sides: the merged
+    text and how many places kept the server's lines over the remote's, or None if it cannot be
+    merged this way.
 
     Where both sides only added lines at the same spot - an entry at the end of the same list on
-    each side - both are kept, the server's first. Where both changed the same lines, the server's
-    are kept. None with no common ancestor, or when the result's blocks would not balance."""
-    sides = [_blob(directory, f":{stage}:{path}") for stage in (2, 1, 3)]
+    each side - both are kept, the server's first; but only once where the server's already hold
+    the remote's. Where both changed the same lines, the server's are kept. None when the result's
+    blocks would not balance."""
+    sides = [_blob(directory, blob) for blob in (server, base, remote)]
     if any(side is None for side in sides):
         return None
     with tempfile.TemporaryDirectory() as scratch:
@@ -667,7 +919,9 @@ def _merge_by_hunks(directory: Path, path: str) -> tuple[bytes, int] | None:
                 out += sections["server"]
                 places += 1
             else:
-                out += sections["server"] + sections["remote"]
+                out += sections["server"]
+                if not _holds(sections["server"], sections["remote"]):
+                    out += sections["remote"]
             part = None
         elif part:
             sections[part].append(line)
@@ -679,6 +933,11 @@ def _merge_by_hunks(directory: Path, path: str) -> tuple[bytes, int] | None:
     if not blocks_balance(text):
         return None
     return text.encode("utf-8", "surrogateescape"), places
+
+
+def _holds(lines: list[str], run: list[str]) -> bool:
+    """Whether some lines are among others, together and in order."""
+    return any(lines[i:i + len(run)] == run for i in range(len(lines) - len(run) + 1))
 
 
 def blocks_balance(text: str) -> bool:
@@ -885,6 +1144,8 @@ def _one_pass(directory: Path, url: str | None, branch: str) -> Outcome:
     try:
         if (directory / ".git").exists():
             ensure_repository(directory, branch)  # What a pass cut short left to finish.
+            _finish_taking_in(directory)
+            _leave_old_merge(directory)
         if url and not seeded:
             match_remote_format(directory, url, branch)
         if (directory / ".git").exists():
